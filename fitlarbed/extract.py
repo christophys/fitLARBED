@@ -248,16 +248,24 @@ def bad_pixels(mean_raw, centre, lines=True, k=12.0, keep=70):
         n = d.shape[1 - ax]
         # medians over segments along the line, so that half lines are found, too
         segs = np.array_split(np.arange(d.shape[ax]), 8)
-        for s in segs:
-            v = np.median(d.take(s, axis=ax), axis=ax)
-            e = 1.4826 * np.median(np.abs(v - np.median(v))) + 1e-9
-            bad = np.abs(v - np.median(v)) > k * e
+        B = np.zeros((8, n), bool)
+        for i, g in enumerate(segs):
+            v = np.median(d.take(g, axis=ax), axis=ax)
+            e = 1.4826 * np.median(np.abs(v - np.median(v))) + 1e-9 + 2e-4 * np.percentile(mean_raw, 99)
+            B[i] = np.abs(v - np.median(v)) > k * e
+        # a defect runs along the line: at least three segments in a row (Bragg spots fill one or two)
+        C = np.pad(B, ((2, 2), (0, 0)))
+        run = np.zeros_like(B)
+        for o in range(3):
+            run |= C[2 - o:10 - o] & C[3 - o:11 - o] & C[4 - o:12 - o]
+        for i, g in enumerate(segs):
+            bad = run[i]
             if bad.mean() < 0.1:
                 for b in np.flatnonzero(bad):
                     if ax == 0:
-                        m[s[0]:s[-1] + 1, max(b - 1, 0):min(b + 2, n)] = True
+                        m[g[0]:g[-1] + 1, max(b - 1, 0):min(b + 2, n)] = True
                     else:
-                        m[max(b - 1, 0):min(b + 2, n), s[0]:s[-1] + 1] = True
+                        m[max(b - 1, 0):min(b + 2, n), g[0]:g[-1] + 1] = True
     if centre is not None:                                # the glare of the direct beam is not a defect
         y, x = np.ogrid[:m.shape[0], :m.shape[1]]
         m &= np.hypot(y - centre[0], x - centre[1]) > keep

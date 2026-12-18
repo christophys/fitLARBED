@@ -12,6 +12,7 @@ import re
 import threading
 import time
 import traceback
+import warnings
 
 import ipywidgets as W
 import numpy as np
@@ -191,14 +192,14 @@ def shape_figure(r, directions, scale, fit=None):
         for s in (1, -1):
             a[0].plot([s * .8 * h * u[1], s * h * u[1]], [s * .8 * h * u[0], s * h * u[0]], color="#7fd3ff", lw=1.5)
     a[0].set(title="mean spot (log); blue: face normals", xlabel="pixels", xlim=(-h, h), ylim=(h, -h))
-    y = r.azimuth * 1e4 * scale ** 2
+    y = r.azimuth / np.nanmedian(r.azimuth)
     a[1].plot(r.angles, y, color=BLUE, lw=1.5)
     for k, u in directions.items():
         if "control" not in k:
             for s in (0, 180):
                 a[1].axvline((np.degrees(np.arctan2(u[0], u[1])) + s) % 360, color=ORANGE, lw=1, ls="--")
     lo, hi = np.nanpercentile(y, [2, 93])
-    a[1].set(xlabel="angle in the pattern (deg)", ylabel="q² × intensity (10⁻⁴)", ylim=(lo - .1 * (hi - lo),
+    a[1].set(xlabel="angle in the pattern (deg)", ylabel="q² × intensity (median = 1)", ylim=(lo - .1 * (hi - lo),
              hi + 1.2 * (hi - lo)), title="ring between the dotted circles", xticks=range(0, 361, 60))
     n = [k for k in r.width if "control" not in k]
     for i, k in enumerate(n):
@@ -208,7 +209,7 @@ def shape_figure(r, directions, scale, fit=None):
     if fit is not None:
         from .shape import predicted_width
         a[2].axvline(predicted_width(*fit) / 10, color=ORANGE, lw=2, label="cubes with the fitted thicknesses")
-        a[2].legend(frameon=False, loc="upper right")
+        a[2].legend(frameon=False, loc="lower right")
     a[2].set(xlabel="nm", ylim=(-.7, len(n) + .2), title="mean particle width from the streaks")
     a[2].set_xlim(0, max(200, 1.1 * min(400, max([r.width[k][2] / 10 for k in n if np.isfinite(r.width[k][2])] or [1]))))
     for x in a[1:]:
@@ -570,7 +571,8 @@ class App:
         q, fr = self.inten, self.frame()
         I = np.where(q.valid, q.I, np.nan)
         I[:, ~q.hkl.any(1)] = np.nan
-        with np.errstate(all="ignore"):
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
             top = np.nan_to_num(np.nanquantile(np.where(np.isnan(I).mean(0) > .5, np.nan, I), .995, axis=0))
         js = np.argsort(-top)[:16 if model is None else 7]
         js = js[np.argsort(np.linalg.norm(fr.g(q.hkl[js]), axis=1))]
@@ -645,7 +647,8 @@ class App:
                     W.VBox([self.m_epochs, self.m_lr, self.m_rel, self.m_floor, self.m_kin, self.m_conv, self.m_convfit]),
                     W.VBox([self.m_s1, self.m_s2, self.m_twin])]),
             W.HTML("<small><b>kinematic weights</b>: share of the epochs (0 to 1) in which intensities with little multiple "
-                   "scattering count more (1/C₂, after G. Kornilov); helps fits that start from random phases. "
+                   "scattering count more (1/C₂, after G. Kornilov); helps fits that start from random phases. While "
+                   "the weights change, the misfit may rise; compare only its final values. "
                    "<b>convergence</b>: semi-angle of the illumination; 0 = parallel, otherwise four times slower.</small>"),
             b, self.s_fit, self.i_fit, self.i_cmp])
 

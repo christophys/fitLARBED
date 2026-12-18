@@ -17,6 +17,7 @@ from fitlarbed.pipeline import ExtractSettings, run
 ap = argparse.ArgumentParser()
 ap.add_argument("files"), ap.add_argument("--start", default="structure"), ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--epochs", type=int, default=150)
+ap.add_argument("--thickness", type=float, default=700.0, help="centre of the start distribution (Angstrom)")
 ap.add_argument("--convergence", type=float, default=0.0, help="semi-angle in mrad (start value, refined)")
 ap.add_argument("--kinematic-weight", type=float, default=0.0)
 a = ap.parse_args()
@@ -32,11 +33,11 @@ f = Fit(F, q, ModelOptions(gmax=2.6, selection="coupling", c_strong=10, c_weak=8
                            thickness_nodes=(150, 300, 500, 800, 1200, 1700, 2400)),
         FitOptions(start="structure" if a.start == "disturbed" else a.start, seed=a.seed, epochs=a.epochs, scale="pattern",
                    rel_error=.1, floor=2e-3, frame_tilt=.3, refine_tilt_map=True, batch=490,
-                   refine_convergence=a.convergence > 0, kinematic_weight=a.kinematic_weight), 700.0)
+                   refine_convergence=a.convergence > 0, kinematic_weight=a.kinematic_weight), a.thickness)
 if a.start == "disturbed":                                                  # +-40 % at random
     f.set_u(f.u_start * np.random.default_rng(a.seed).uniform(.6, 1.4, len(f.u_start)))
 f.run(progress=lambda p, t: print(t, flush=True))
-f.save(f"mgo_{a.start}_{a.seed}_c{a.convergence:g}_k{a.kinematic_weight:g}.npz")
+f.save(f"mgo_{a.start}_{a.seed}_c{a.convergence:g}_k{a.kinematic_weight:g}_t{a.thickness:g}.npz")
 r = f.result()
 for s in r["shells"]:
     print("|g| %.1f - %.1f: R = %3.0f %%, correlation %.3f" % (s["lo"], s["hi"], 100 * s["R"], s["cc"]))

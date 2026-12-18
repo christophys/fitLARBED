@@ -21,7 +21,7 @@ In Jupyter: `from fitlarbed.app import App; App().ui`
 | Tab | What it does |
 |---|---|
 | 1 Data | opens the `.nxs` files of one scan from a NOMAD project (read on demand) or from disk; crystal and zone axis |
-| 2 Intensities | finds the direct beam, lattice, lens distortion and spot shape; integrates every reflection |
+| 2 Intensities | lattice (one zone axis, 3D, or thin film), lens distortion, spot shape, intensities; particle shape from the streaks |
 | 3 Model and fit | beam selection, thickness, test fits, comparison with the measured LARBED maps |
 | 4 GPU cluster | stores the job in NOMAD and submits it with address, user name and password, or with a command |
 | 5 Results | reads progress and results of the cluster jobs from NOMAD |
@@ -53,6 +53,23 @@ intensities are computed, too, so measured weak reflections contribute to the fi
 
 Within 15 mrad of the zone axis the errors are about twice as large or more, up to 35 % with c_s = 10 and 12 % with c_s = 40.
 
+**Three-dimensional lattices** (`lattice3d.py`, `pipeline3d.py`). For large cells along the beam or tilted crystals, the
+reflections belong to several Laue zones. With descan a spot keeps its place, and the tilt at which it lights up gives the third
+coordinate. *Crystal mode:* all peaks become a 3D point cloud, the known cell is fitted to it (orientation, camera length,
+distortion, tilt map), and close spots are separated by a joint profile fit. *Film mode:* the reflections along one rod leave
+the film as one beam; their amplitudes are added, twins share the structure factors, and the orientation follows from the
+intensities along the rods.
+
+![KNbO: peaks of all patterns](docs/lattice3d.png)
+
+**Beam convergence.** The intensities are averaged over the illumination cone (four directions); the semi-angle is fitted.
+
+**Kinematic weights** (option `kinematic_weight`). After G. Kornilov: at the beginning, intensities count with 1/C₂, the
+inverse of the largest second-order (multiple-scattering) coefficient; the weights then slide to equal ones.
+
+**Particle shape** (`shape.py`). Streaks of the mean spot along the face normals, 1/(2π²Lq²) of its intensity per unit of q
+and side, give the mean particle width L, which can be compared with the fitted thickness.
+
 **Fit** (`fit.py`). Parameters: U_g (relative to the magnitude expected from the composition, with a weak prior of that
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
 is computed, not the matrix exponential; CPUs use a small C kernel, GPUs torch.
@@ -75,9 +92,33 @@ amplitudes. Error of U_g when all reflections above 0.5 1/Å are **withheld** fr
 nominal, depending on direction; the illuminated thickness is mostly about 170 nm. From starts disturbed by ± 40 % the fit
 returns to neutral-atom structure factors within 1–8 % up to 2 1/Å and 14 % for 2–3 1/Å (R = 25 %).
 
-**Limits.** Random-phase starts did not converge for MgO (4 starts) nor for hot Ga₂O₃ with the large basis (2 starts); their
-misfit is clearly higher, so they are recognised without a reference. Use many starts on the cluster, or a known structure.
-Phonon correlations and counting noise are not part of the simulation. Nothing has run on a real cluster or GPU yet.
+The streaks of the spots give a lateral width of 43–50 nm (33–113 nm), less than the thickness along the beam.
+
+![MgO: particle shape](docs/particle_shape.png)
+
+**Convergence and random starts** (β-Ga₂O₃ simulation, 1800 K): the fitted cone is 0.84 mrad (true: 0.81). With kinematic
+weights 2 of 5 random-phase starts approach the true structure within 120 epochs, with equal weights none of 5; one continued
+to 300 epochs reaches the accuracy of the start from the known structure.
+
+![Random starts and convergence](docs/convergence_and_weights.png)
+
+**K₂Nb₁₄O₃₆, measured** (`examples/knbo_fit.py`; NOMAD project _K5C0N-2T3qGu66J5qonkQ): indexed in 3D without hints; Friedel
+pairs agree within 7–21 %. The refinement from cell and composition alone is not converged (withheld tilts: R = 64 %).
+
+**Bi₂Se₃ film, measured** (`examples/bi2se3_fit.py`; NOMAD project xIocFzVpS36t0x4NHSDZtg): six quintuple layers, tilted by 8.4°,
+twinned 60 : 40. The stacking of the twins is not understood yet, and the structure factors are not determined (R = 30 % for very
+different solutions).
+
+![Bi2Se3: rods](docs/rods.png)
+
+**Limits.** Random starts did not converge for Ga₂O₃ at 7200 K. A poor solution has a clearly higher misfit for Ga₂O₃ and MgO, but
+not for Bi₂Se₃. Phonon correlations and counting noise are not part of the simulation. Nothing has run on a real cluster or
+GPU yet.
+
+## NeXus files
+
+`nexus.write_larbed` writes scans in the layout of the EMingest files, `nexus.from_simulation` converts simulated scans, and
+`nexus.add_sum` adds the sum of all patterns as default view to an existing file.
 
 ## GPU cluster
 
