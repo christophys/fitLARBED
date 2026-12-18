@@ -149,6 +149,22 @@ class ModelOptions:
     thickness_points: int = 1        # > 1: incoherent mean over a Gaussian thickness distribution
     thickness_nodes: tuple = ()      # fixed thicknesses (Angstrom) whose shares are fitted (thickness histogram)
     chunk: int = 128                 # patterns per batch
+    laue: bool = False               # reflections of all Laue zones (3D), not only of the zone [uvw]
+    rods: bool = False               # reflections with the same transverse vector are one diffracted beam
+    twins: tuple = ()                # further domains side by side: 3 x 3 matrices T, reflection h of the main domain
+                                     # coincides with h T of the twin; their shares of the area are fitted
+    convergence: float = 0.0         # semi-angle of the illumination cone in mrad (start value if it is refined)
+
+
+def twin_rotations(frame, twins):
+    """Rotations D (identity first) of the lattices of the twins: g_twin(h T) = D g(h T) = g(h)."""
+    B, out = frame.axes @ frame.crystal.rec, [np.eye(3)]           # columns of B: a*, b*, c* in the frame
+    for T in twins:
+        D = B @ np.linalg.inv(B @ np.asarray(T, float).T)
+        if np.abs(D @ D.T - np.eye(3)).max() > 1e-3:
+            raise ValueError("twin matrix is not a symmetry of the lattice metric")
+        out.append(D)
+    return out
 
 
 class LarbedModel(torch.nn.Module):
@@ -160,8 +176,14 @@ class LarbedModel(torch.nn.Module):
         super().__init__()
         self.frame, self.opt = frame, opt
         self.dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.D = twin_rotations(frame, opt.twins)
+        if hkl is None and opt.laue:
+            reach = opt.s_strong if opt.selection == "excitation" else 0.02
+            hkl = cr.reflections_3d(frame, opt.gmax, tilts, max(reach, opt.s_weak if opt.selection == "excitation"
+                                                                else 0.03), opt.energy_eV, self.D)
         self.hkl = cr.reflections(frame, opt.gmax) if hkl is None else np.asarray(hkl)
         assert (self.hkl[0] == 0).all(), "000 must be the first reflection"
+        self._domains()
         self.K = 1 / cr.wavelength(opt.energy_eV)
         self.tilts = np.atleast_2d(np.asarray(tilts, float))
         self._select()
@@ -183,6 +205,54 @@ class LarbedModel(torch.nn.Module):
         self.dtilt = torch.nn.Parameter(f(np.zeros((len(self.tilts), 2))), requires_grad=False)  # mrad, per frame
         self.tmap = torch.nn.Parameter(f(np.zeros((2, 2))))  # correction of the tilt map: tau = (1 + tmap) t + offset
         self.register_buffer("t_mid", self.t_tilts.mean(0))  # (about the centre of the scan)
+        self.log_conv = torch.nn.Parameter(f(np.log(max(opt.convergence, 1e-3))), requires_grad=False)
+        self.normal = f(getattr(frame, "normal", (0, 0, 1.0)))
+        self.per_thickness = False                            # True: intensities of every thickness node
+        self._rods()
+        self._partners()
+
+    def _domains(self):
+        """Complete the reflections so that every one has its partner in the twins; shares of the domains."""
+        for T in self.opt.twins:
+            T = np.asarray(T, float)
+            hs = np.unique(np.r_[self.hkl, np.round(self.hkl @ T).astype(int),
+                                 np.round(self.hkl @ np.linalg.inv(T)).astype(int)], axis=0)
+            if not self.opt.rods:
+                hs = hs[cr.lattice_allowed(self.frame.crystal, hs)]
+                self.hkl = hs[np.lexsort((hs[:, 2], hs[:, 1], hs[:, 0], np.linalg.norm(self.frame.g(hs), axis=1)
+                                          .round(6)))]
+        n = len(self.D)
+        self.twin_logit = torch.nn.Parameter(torch.zeros(n, device=self.dev), requires_grad=n > 1)
+        self.t_D = torch.as_tensor(np.array(self.D), dtype=torch.float32, device=self.dev)
+
+    def _partners(self):
+        """Index (reflection or rod member) of the twin that coincides with every reflection of the main domain."""
+        self.perm = [np.arange(len(self.hkl))]
+        n = self.frame.normal
+        tr = lambda g: g - (g @ n)[:, None] * n if self.opt.rods else g
+        from scipy.spatial import cKDTree
+        tree = cKDTree(tr(self.frame.g(self.hkl)))
+        for D in self.D[1:]:
+            d, j = tree.query(tr(self.frame.g(self.hkl) @ D))          # D^T g
+            self.perm.append(np.where(d < 1e-3, j, -1))
+        self.t_perm = torch.as_tensor(np.array(self.perm), device=self.dev)
+
+    def shares(self):
+        """Shares of the domains in the area."""
+        return torch.softmax(self.twin_logit, 0)
+
+    def _rods(self):
+        """beams: rows of one measured spot each.  Reflections whose g differ only along the surface normal leave the
+        film as one plane wave: their amplitudes are added with the phases exp(2 pi i g_n t)."""
+        n = self.frame.normal if hasattr(self.frame, "normal") else np.array([0, 0, 1.0])
+        g = self.frame.g(self.hkl)
+        self.gn = torch.as_tensor(g @ n, dtype=torch.float32, device=self.dev)
+        self.rod = np.arange(len(self.hkl))
+        if self.opt.rods:
+            q = np.round((g - (g @ n)[:, None] * n) / 1e-4).astype(int)
+            _, self.rod = np.unique(np.round(q / 5).astype(int), axis=0, return_inverse=True)
+            self.rod = self.rod.ravel()
+        self.t_rod = torch.as_tensor(self.rod, device=self.dev)
 
     # ------------------------------------------------------------------ beam selection
     def envelope(self, hkl):
@@ -192,13 +262,13 @@ class LarbedModel(torch.nn.Module):
         v = sum(cr.fe(e, s) ** 2 * np.exp(-4 * np.pi ** 2 * u * s ** 2) for e, u in zip(c.symbols, c.uiso))
         return np.sqrt(v) * cr.gamma(self.opt.energy_eV) / (np.pi * c.volume)
 
-    def excitation(self):
+    def excitation(self, dom=0):
         """A_gg / (2 K) = s_g for all tilts, shape (patterns, reflections)."""
-        g, k = self.frame.g(self.hkl), self.K * cr.directions(self.tilts)
+        g, k = self.frame.g(self.hkl), self.K * cr.directions(self.tilts) @ self.D[dom]
         return (-(2 * k @ g.T) - (g ** 2).sum(1)) / (2 * self.K)
 
     def _select(self):
-        o, s = self.opt, np.abs(self.excitation())
+        o, s = self.opt, np.abs(np.concatenate([self.excitation(d) for d in range(len(self.D))]))
         if o.selection == "coupling":
             # largest coupling of every reflection to any other one, |s| / (lambda |U|) <= c
             d = (self.hkl[:, None] - self.hkl[None]).reshape(-1, 3)
@@ -215,7 +285,7 @@ class LarbedModel(torch.nn.Module):
         pad = lambda L, m: np.array([np.r_[a, np.full(m - len(a), -1)] for a in L], int).reshape(len(L), m)
         self.strong = pad(ls, max(map(len, ls)))
         self.weak = pad(lw, max(map(len, lw)))
-        self.order = np.argsort([len(a) for a in ls], kind="stable")
+        self.order = np.argsort([len(a) for a in ls[:len(self.tilts)]], kind="stable")
 
     def _unique(self):
         """Structure factors occurring in the matrices: one representative of every pair (h, -h)."""
@@ -268,22 +338,46 @@ class LarbedModel(torch.nn.Module):
         x, w = (torch.as_tensor(a, dtype=torch.float32, device=self.dev) for a in (x, w / w.sum()))
         return (t * (1 + torch.exp(self.log_spread) * x)).clamp_min(1.0), w
 
-    def directions(self, p):
+    def directions(self, p, shift=None, dom=0):
         t = self.t_tilts[p]
         t = t + (t - self.t_mid) @ self.tmap.T + self.offset + self.dtilt[p]
+        if shift is not None:
+            t = t + shift
         k = torch.cat([torch.tan(t * 1e-3), torch.ones(len(t), 1, device=self.dev)], 1)
-        return k / k.norm(dim=1, keepdim=True)
+        return k / k.norm(dim=1, keepdim=True) @ self.t_D[dom]         # D^T k
 
     # ------------------------------------------------------------------ forward model
     def intensities(self, patterns):
-        """Intensities (len(patterns), len(hkl)); reflections that are neither strong nor weak are zero."""
+        """Intensities (len(patterns), len(hkl)); reflections that are neither strong nor weak are zero.  With
+        opt.rods every reflection of a rod gets the intensity of the whole spot."""
+        if len(self.D) == 1:
+            return self._cone(patterns, 0)
+        w = self.shares()
+        out = 0
+        for d in range(len(self.D)):
+            I = self._cone(patterns, d)
+            I = torch.cat([I, torch.zeros_like(I[..., :1])], -1)[..., self.t_perm[d]]
+            out = out + (w[d] * I if not self.per_thickness else I[None] * torch.eye(len(self.D), device=self.dev)
+                         [d][:, None, None, None])
+        return out.reshape(-1, *out.shape[2:]) if self.per_thickness else out
+
+    def _cone(self, patterns, dom):
+        if self.opt.convergence <= 0:
+            return self._parallel(patterns, None, dom)
+        # illumination cone: four directions with the variance of a disc of this radius (exact to third order)
+        r = torch.exp(self.log_conv) / np.sqrt(2)
+        e = torch.tensor([[1., 0.], [0., 1.], [-1., 0.], [0., -1.]], device=self.dev)
+        return sum(self._parallel(patterns, r * d, dom) for d in e) / 4
+
+    def _parallel(self, patterns, shift=None, dom=0):
         o, dev = self.opt, self.dev
         p = np.asarray(patterns)
-        S = self.strong[p]
+        q = p + dom * len(self.tilts)
+        S = self.strong[q]
         S = torch.as_tensor(S[:, (S >= 0).any(0)], device=dev)
-        W = self.weak[p]
+        W = self.weak[q]
         W = torch.as_tensor(W[:, (W >= 0).any(0)] if W.shape[1] else W, device=dev)
-        k = self.directions(torch.as_tensor(p, device=dev))
+        k = self.directions(torch.as_tensor(p, device=dev), shift, dom)
         a = -(2 * self.K * k @ self.g.T) - (self.g ** 2).sum(1)                 # A_gg of all reflections
         v, va = self.potentials()
         z = torch.zeros(1, dtype=v.dtype, device=dev)
@@ -314,19 +408,48 @@ class LarbedModel(torch.nn.Module):
                 else:                                                           # mean of eq. 20 and its adjoint form
                     B2 = torch.bmm(Us / self._gap(aW[:, None, :] - aS[:, :, None]), Uw)
                     A = A - 0.5 * (B1 + B2)
-        kn = self.K * k[:, 2]
+        kn = self.K * (k @ (self.normal @ self.t_D[dom]))
         t, wt = self.thicknesses()
         psi = evolve(A, np.pi / kn, t)                                         # (T, B, n)
+        if o.rods:
+            return self._rod_sum(psi, S, W, A, aS, aW if W.shape[1] else None, Uw if W.shape[1] else None, t, wt, kn)
         I = torch.zeros(len(p), len(self.hkl) + 1, dtype=torch.float32, device=dev)
+        if self.per_thickness:
+            J = torch.zeros(len(t), len(p), len(self.hkl) + 1, device=dev)
+            J = J.scatter_add(2, torch.where(S >= 0, S, len(self.hkl))[None].expand(len(t), -1, -1), psi.abs() ** 2)
+            if W.shape[1]:
+                J = J.scatter_add(2, torch.where(W >= 0, W, len(self.hkl))[None].expand(len(t), -1, -1),
+                                  self._weak(psi, Uw, aW, aS, t, kn).abs() ** 2)
+            return J[:, :, :-1]
         Is = ((psi.real ** 2 + psi.imag ** 2) * wt[:, None, None]).sum(0)
         I = I.scatter_add(1, torch.where(S >= 0, S, len(self.hkl)), Is)
         if W.shape[1]:
-            M = -Uw / self._gap(aW[:, :, None] - aS[:, None, :])
-            ph = torch.exp(1j * np.pi * t[:, None, None] * (aW / kn[:, None])[None])
-            pw = torch.einsum("bws,tbs->tbw", M, psi) - ph * M[:, :, 0][None]
+            pw = self._weak(psi, Uw, aW, aS, t, kn)
             Iw = ((pw.real ** 2 + pw.imag ** 2) * wt[:, None, None]).sum(0)
             I = I.scatter_add(1, torch.where(W >= 0, W, len(self.hkl)), Iw)
         return I[:, :-1]
+
+    def _weak(self, psi, Uw, aW, aS, t, kn):
+        """Amplitudes of the weak beams at the exit surface, (thicknesses, patterns, weak beams)."""
+        M = -Uw / self._gap(aW[:, :, None] - aS[:, None, :])
+        ph = torch.exp(1j * np.pi * t[:, None, None] * (aW / kn[:, None])[None])
+        return torch.einsum("bws,tbs->tbw", M, psi) - ph * M[:, :, 0][None]
+
+    def _rod_sum(self, psi, S, W, A, aS, aW, Uw, t, wt, kn):
+        T, B, n = len(t), len(S), int(self.rod.max()) + 1
+        sums = torch.zeros(T, B, n + 1, dtype=psi.dtype, device=self.dev)
+
+        def add(sums, amp, J):
+            ph = torch.exp(2j * np.pi * t[:, None, None] * self.gn[J.clamp_min(0)][None])
+            idx = torch.where(J >= 0, self.t_rod[J.clamp_min(0)], n)
+            return sums.scatter_add(2, idx[None].expand(T, -1, -1), amp * ph)
+        sums = add(sums, psi, S)
+        if W.shape[1]:
+            sums = add(sums, self._weak(psi, Uw, aW, aS, t, kn), W)
+        I = sums.real ** 2 + sums.imag ** 2
+        if self.per_thickness:
+            return I[:, :, self.t_rod]
+        return (I * wt[:, None, None]).sum(0)[:, self.t_rod]
 
     def _gap(self, d):
         """Energy denominators, kept away from zero (a weak beam is far from the Ewald sphere, a strong one may not
@@ -340,10 +463,26 @@ class LarbedModel(torch.nn.Module):
             return np.concatenate([self.intensities(p[i:i + self.opt.chunk]).cpu().numpy()
                                    for i in range(0, len(p), self.opt.chunk)])
 
+    def simulate_nodes(self, patterns=None):
+        """Intensities of every thickness node: (nodes, patterns, reflections)."""
+        p = np.arange(len(self.tilts)) if patterns is None else np.asarray(patterns)
+        self.per_thickness = True
+        try:
+            with torch.no_grad():
+                return np.concatenate([self.intensities(p[i:i + self.opt.chunk]).cpu().numpy()
+                                       for i in range(0, len(p), self.opt.chunk)], 1)
+        finally:
+            self.per_thickness = False
+
     def category(self):
-        """(patterns, reflections): 2 strong, 1 weak, 0 neglected."""
-        c = np.zeros((len(self.tilts), len(self.hkl) + 1), np.int8)
-        np.put_along_axis(c, self.weak, 1, 1)
-        np.put_along_axis(c, self.strong, 2, 1)
-        c[:, -1] = 0
-        return c[:, :-1]
+        """(patterns, reflections): 2 strong, 1 weak, 0 neglected (with twins: the most in any domain)."""
+        P, out = len(self.tilts), None
+        for d in range(len(self.D)):
+            c = np.zeros((P, len(self.hkl) + 1), np.int8)
+            q = slice(d * P, (d + 1) * P)
+            np.put_along_axis(c, self.weak[q], 1, 1)
+            np.put_along_axis(c, self.strong[q], 2, 1)
+            c[:, -1] = 0
+            c = c[:, self.perm[d]]                                 # -1: the last column, zero
+            out = c if out is None else np.maximum(out, c)
+        return out

@@ -264,6 +264,21 @@ def bad_pixels(mean_raw, centre, lines=True, k=12.0, keep=70):
     return m
 
 
+def saturation_level(data, centres, offsets=None, n=60, half=6, flat=0.12):
+    """Counts above which the camera clips, or None.  Clipped spots have a flat top: at least nine pixels within
+    `flat` of the 3rd brightest one (looked for in the direct beam, the brightest spot)."""
+    lev = []
+    for i in np.linspace(0, len(data) - 1, min(n, len(data))).astype(int):
+        y, x = np.round(centres[i]).astype(int)
+        w = np.sort(data[i][max(y - half, 0):y + half + 1, max(x - half, 0):x + half + 1].ravel())[::-1]
+        w = w[w < 6.5e4]
+        if len(w) > 20 and w[2] > 500 and w[11] > (1 - flat) * w[2]:
+            lev.append(np.median(w[:12]))
+    if len(lev) < 0.5 * min(n, len(data)):
+        return None
+    return float(np.median(lev))
+
+
 def integrate(frame, pos, opt: ExtractOptions, mask=None, iterations=1, profile=None):
     """Background-subtracted intensities at pos (row, column) of one pattern.
 

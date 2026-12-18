@@ -28,6 +28,7 @@ class ExtractSettings:
     tails: tuple = ()                # one-sided streaks (dr, dc), e.g. shutter smear
     bad_lines: bool = True
     distortion: bool = True
+    saturation: float = 0.0          # counts; spots with a brighter pixel are left out; 0: automatic
     lag: object = "auto"             # frames by which the images lag behind the recorded tilts
     calibrate: bool = True           # map of the tilts from the Bragg lines
 
@@ -52,7 +53,13 @@ def _part(progress, a, b):
     return (lambda f, t="": progress(a + (b - a) * f, t)) if progress else None
 
 
-def prepare(data, frame, s: ExtractSettings, progress=None, state=None):
+def _nearest(basis):
+    """Distance of neighbouring spots in pixels."""
+    b1, b2 = basis
+    return min(np.hypot(*(i * b1 + j * b2)) for i in range(-2, 3) for j in range(-2, 3) if i or j)
+
+
+def prepare(data, frame, s: ExtractSettings, progress=None, state=None, hkl=None):
     """Direct beam, aligned images, lattice, spot shape -> everything needed for the integration."""
     st = state or ExtractState()
     if st.centres is None:
@@ -64,21 +71,26 @@ def prepare(data, frame, s: ExtractSettings, progress=None, state=None):
     if s.basis:
         st.basis = np.array(s.basis, float)
     else:
-        p = ex.peaks(st.mx)
+        # spacing of the spots in pixels: shortest vector of the pattern's lattice
+        e = frame.g([s.g1, s.g2])[:, :2]
+        d = _nearest(e) / scale if scale else 60.0
+        k = float(np.clip(d / 45, 0.3, 1))
+        p = ex.peaks(st.mx, sigma=max(1.0, 2.5 * k), min_distance=max(3, int(12 * k)), snr=6 * k)
         st.basis, rms, n = ex.find_lattice(p, c, ratio, angle, g1 / scale if scale else None)
         st.notes.append(f"lattice: {n} of {len(p)} spots indexed, rms {rms:.1f} px")
-    hkl = cr.reflections(frame, s.gmax)
+    hkl = cr.reflections(frame, s.gmax) if hkl is None else np.asarray(hkl)      # 000 first
     hm = ex.in_plane(hkl, s.g1, s.g2)
     off = hm @ st.basis
     if s.distortion:
-        off, b, a, n = ex.refine_offsets(st.mx, c, off, hm, radius=min(12, 0.2 * np.hypot(*st.basis[0])))
+        off, b, a, n = ex.refine_offsets(st.mx, c, off, hm, radius=float(np.clip(0.3 * _nearest(st.basis), 3, 12)))
         if np.isfinite(a):
             st.notes.append(f"lens distortion fitted to {n} spots: rms {b:.1f} -> {a:.1f} px")
-    margin = 12
+    near = _nearest(st.basis)
+    margin = int(np.clip(0.4 * near, 4, 12))
     ok = ((c + off > margin) & (c + off < np.array(data.shape) - margin)).all(1)
     ok[0] = True
     st.hkl, st.offsets = hkl[ok], off[ok]
-    half = int(min(20, 0.32 * np.hypot(*st.basis[0])))
+    half = int(np.clip(0.45 * near, 5, 20))
     try:
         P, st.radius, st.enclosed = ex.spot_profile(data, st.centres, st.offsets, half=half,
                                                     progress=_part(progress, .7, 1))
@@ -88,8 +100,17 @@ def prepare(data, frame, s: ExtractSettings, progress=None, state=None):
     r = s.r_in or (float(np.interp(s.enclosed, st.enclosed, st.radius)) if st.enclosed is not None else 6.0)
     st.mask = ex.bad_pixels(st.mean, c) if s.bad_lines else None
     gd = [np.array(ex.in_plane([f], s.g1, s.g2)[0] @ st.basis).tolist() for f in s.facets]
+    if r + s.ring_gap + s.ring_width > near - 0.5 * r:            # dense patterns: smaller aperture and ring
+        r = min(r, 0.36 * near)
     st.options = ex.ExtractOptions(r_in=r, r_gap=s.ring_gap, r_out=r + s.ring_gap + s.ring_width, streaks=gd,
                                    tails=[list(map(float, t)) for t in s.tails])
+    sat = s.saturation
+    if not sat:
+        level = ex.saturation_level(data, st.centres)
+        if level:
+            sat = 0.8 * level
+            st.notes.append(f"the camera clips at about {level:.0f} counts: spots above {sat:.0f} are left out")
+    st.options.saturation = sat or 6.0e4
     st.notes.append(f"{len(st.hkl) - 1} reflections on the detector, aperture radius {r:.1f} px")
     return st
 
@@ -113,9 +134,9 @@ def finish(inten, frame, s: ExtractSettings, notes=None):
     return ex.apply_calibration(inten, cal, frame), cal
 
 
-def run(data, frame, s: ExtractSettings, progress=None, stop=None, state=None):
+def run(data, frame, s: ExtractSettings, progress=None, stop=None, state=None, hkl=None):
     """Raw data -> (Intensities in the crystal frame, ExtractState)."""
-    st = prepare(data, frame, s, _part(progress, 0, .3), state)
+    st = prepare(data, frame, s, _part(progress, 0, .3), state, hkl)
     r = ex.extract(data, st.centres, st.offsets, st.hkl, st.options, st.mask, st.profile if s.use_profile else None,
                    _part(progress, .3, 1), stop)
     r.meta.update(settings=asdict(s), basis=st.basis.tolist())

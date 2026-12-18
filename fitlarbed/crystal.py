@@ -111,20 +111,58 @@ def ga2o3():
     return Crystal(cell, sym, frac, u, "beta-Ga2O3")
 
 
-PRESETS = {"MgO": mgo, "beta-Ga2O3": ga2o3}
+def bi2se3(a=4.143, c=28.636, z_bi=0.4008, z_se=0.2117, u_bi=0.008, u_se=0.010):
+    """Bi2Se3 (R-3m, hexagonal axes).  The origin is an inversion centre in the middle of the van der Waals gap, so
+    that a film of complete quintuple layers (c / 3 each) starts at z = 0."""
+    sym, frac, u = [], [], []
+    for x, y, z in ((0, 0, 0), (2 / 3, 1 / 3, 1 / 3), (1 / 3, 2 / 3, 2 / 3)):
+        for e, q, v in (("Bi", z_bi, u_bi), ("Bi", -z_bi, u_bi), ("Se", 0, u_se), ("Se", z_se, u_se),
+                        ("Se", -z_se, u_se)):
+            sym.append(e)
+            frac.append((x, y, (z + q + 0.5) % 1))
+            u.append(v)
+    h = np.sqrt(3) / 2 * a
+    return Crystal([[a, 0, 0], [-a / 2, h, 0], [0, 0, c]], sym, frac, u, "Bi2Se3")
+
+
+def knbo(a=27.5, c=3.94, u=0.008):
+    """K2Nb14O36 (K2O . 7 Nb2O5, P4/mbm): only cell and composition are known here.  The atoms (4 formula units) are at
+    random positions: the structure factors of this object are meaningless except for their mean magnitude."""
+    r = np.random.default_rng(0)
+    sym = ["K"] * 8 + ["Nb"] * 56 + ["O"] * 144
+    return Crystal(np.diag([a, a, c]), sym, r.random((len(sym), 3)), u, "K2Nb14O36 (composition only)")
+
+
+PRESETS = {"MgO": mgo, "beta-Ga2O3": ga2o3, "Bi2Se3": bi2se3, "K2Nb14O36": knbo}
 
 
 @dataclass
 class Frame:
     """Orthonormal crystal frame (rows ex, ey, ez in crystal Cartesian axes); ez: zone axis (direct lattice [uvw]),
     ex: projection of the reciprocal vector gx (hkl) perpendicular to ez.  Beam tilts are given in this frame:
-    direction = ez + tan(tx) ex + tan(ty) ey."""
+    direction = ez + tan(tx) ex + tan(ty) ey.
+
+    matrix: general orientation instead (rows ex, ey, ez), e.g. from :func:`lattice3d.orient`; zone and gx are then
+    only labels.  surface: hkl of the surface planes of the film (default: surface perpendicular to ez)."""
     crystal: Crystal
     zone: tuple
     gx: tuple
+    matrix: object = None
+    surface: tuple = ()
     axes: np.ndarray = field(init=False)
+    normal: np.ndarray = field(init=False)
 
     def __post_init__(self):
+        self._set_axes()
+        self.normal = np.array([0, 0, 1.0])
+        if len(self.surface):
+            n = self.crystal.g(self.surface) @ self.axes.T
+            self.normal = n / np.linalg.norm(n) * (np.sign(n[2]) or 1)
+
+    def _set_axes(self):
+        if self.matrix is not None:
+            self.axes = np.asarray(self.matrix, float)
+            return
         z = np.asarray(self.zone, float) @ self.crystal.cell
         z /= np.linalg.norm(z)
         x = self.crystal.g(self.gx)
@@ -133,6 +171,14 @@ class Frame:
             raise ValueError("gx must not be parallel to the zone axis")
         x /= np.linalg.norm(x)
         self.axes = np.array([x, np.cross(z, x), z])
+
+    def to_dict(self):
+        return dict(zone=list(map(float, self.zone)), gx=list(map(float, self.gx)), surface=list(self.surface),
+                    matrix=None if self.matrix is None else np.asarray(self.matrix).tolist())
+
+    @classmethod
+    def from_dict(cls, crystal, d):
+        return cls(crystal, tuple(d["zone"]), tuple(d["gx"]), d.get("matrix"), tuple(d.get("surface") or ()))
 
     def g(self, hkl):
         """g vectors in the frame (x, y in the plane, z along the zone axis)."""
@@ -160,6 +206,24 @@ def reflections(frame, gmax, laue=0.5):
     h = h[lattice_allowed(c, h)]
     s = np.linalg.norm(frame.g(h), axis=1)
     return h[np.lexsort((h[:, 2], h[:, 1], h[:, 0], s.round(6)))]
+
+
+def reflections_3d(frame, gmax, tilts, s_max, energy_eV, rotations=(np.eye(3),)):
+    """hkl with |g| <= gmax of all Laue zones that come closer than s_max (1/Angstrom) to the Ewald sphere for one of
+    the tilts (mrad).  000 comes first, then increasing |g|.  rotations: of the beam directions (twin domains)."""
+    c, K = frame.crystal, 1 / wavelength(energy_eV)
+    n = [int(np.ceil(gmax * np.linalg.norm(c.cell[i]))) for i in range(3)]
+    h = np.stack(np.meshgrid(*[np.arange(-m, m + 1) for m in n], indexing="ij"), -1).reshape(-1, 3)
+    h = h[np.linalg.norm(frame.g(h), axis=1) <= gmax]
+    h = h[lattice_allowed(c, h)]
+    g, k = frame.g(h), K * np.concatenate([directions(tilts) @ np.asarray(D) for D in rotations])
+    s = np.full(len(h), np.inf)
+    for i in range(0, len(k), 64):
+        a = np.abs(-(2 * k[i:i + 64] @ g.T) - (g ** 2).sum(1)) / (2 * K)
+        s = np.minimum(s, a.min(0))
+    h = h[(s <= s_max) | ~h.any(1)]
+    r = np.linalg.norm(frame.g(h), axis=1)
+    return h[np.lexsort((h[:, 2], h[:, 1], h[:, 0], r.round(6)))]
 
 
 def lattice_allowed(c, hkl, tol=1e-3):

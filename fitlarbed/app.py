@@ -126,6 +126,96 @@ class Task:
             self.thread.start()
 
 
+def figure3d(st, q, frame, n=15000):
+    """Point cloud of the peaks (3D mode) or the rods (film)."""
+    from matplotlib.figure import Figure
+    f = Figure(figsize=(14, 4.6), layout="constrained")
+    K = 1 / cr.wavelength(q.meta["energy_eV"])
+    if st.cloud is None:                                       # film: intensity along the strongest rods
+        ax = f.subplots(1, 4)
+        n_ = frame.normal
+        g0 = frame.g(q.hkl)
+        g0 = g0 - (g0 @ n_)[:, None] * n_
+        k = K * cr.directions(q.tilts)
+        top = np.where(q.valid, q.I, 0).max(0) * (np.hypot(*g0.T[:2]) > .1)
+        done = []
+        for j in np.argsort(-top):
+            r = round(float(np.linalg.norm(g0[j])), 2)
+            if any(abs(r - d) < .03 for d in done):
+                continue
+            a = ax[len(done)]
+            done.append(r)
+            for i in np.flatnonzero(np.abs(np.linalg.norm(g0, axis=1) - r) < .02)[:6]:
+                p, b = k @ n_, 2 * k @ g0[i] + g0[i] @ g0[i]
+                v = q.valid[:, i]
+                a.plot((-p + np.sqrt(p * p - b))[v], q.I[v, i], ".", ms=2, label=" ".join(map(str, q.hkl[i])))
+            a.set(xlabel="place on the rod (1/Å)", title=f"rods at {r:.2f} 1/Å")
+            a.legend(fontsize=7, markerscale=4, frameon=False)
+            if len(done) == 4:
+                break
+        ax[0].set_ylabel("intensity (counts)")
+        return f
+    ax = f.subplots(1, 3)
+    X, I = st.cloud[:n, :3], st.cloud[:n, 3]
+    R = frame.axes                                               # into the crystal: coordinates along a*, b*, c*
+    h = (X @ R) @ np.linalg.inv(frame.crystal.rec).T
+    o = [(0, 1), (0, 2), (1, 2)]
+    s = np.clip(2 * np.sqrt(I / np.median(I)), .3, 8)
+    for a, (i, j) in zip(ax, o):
+        a.scatter(h[:, i], h[:, j], s=s, color=BLUE, lw=0, alpha=.5)
+        a.set(xlabel="hkl"[i], ylabel="hkl"[j])
+        for d, lim in ((a.xaxis, a.get_xlim()), (a.yaxis, a.get_ylim())):
+            if lim[1] - lim[0] < 14:
+                d.set_ticks(range(int(np.ceil(lim[0])), int(lim[1]) + 1))
+        a.grid(color="#dddddd", lw=.5)
+    ax[1].set_title("peaks of all patterns in three dimensions, in units of the reciprocal cell", fontsize=11)
+    return f
+
+
+def shape_figure(r, directions, scale, fit=None):
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Circle
+    f = Figure(figsize=(14, 4.6), layout="constrained")
+    a = f.subplots(1, 3)
+    P = r.profile
+    h = P.shape[0] // 2
+    yy, xx = np.mgrid[-h:h + 1, -h:h + 1]
+    b = np.nanmedian(P[np.hypot(yy, xx) > .9 * h])
+    a[0].imshow(np.log10(np.clip((P - b) / np.nanmax(P), 10 ** -4.3, None)), cmap="magma", extent=(-h, h, h, -h))
+    for c in r.q_range:
+        a[0].add_patch(Circle((0, 0), c / scale, fill=False, color="w", lw=.7, ls=":"))
+    for k, u in directions.items():
+        if "control" in k:
+            continue
+        u = np.asarray(u) / np.hypot(*u)
+        for s in (1, -1):
+            a[0].plot([s * .8 * h * u[1], s * h * u[1]], [s * .8 * h * u[0], s * h * u[0]], color="#7fd3ff", lw=1.5)
+    a[0].set(title="mean spot (log); blue: face normals", xlabel="pixels", xlim=(-h, h), ylim=(h, -h))
+    y = r.azimuth * 1e4 * scale ** 2
+    a[1].plot(r.angles, y, color=BLUE, lw=1.5)
+    for k, u in directions.items():
+        if "control" not in k:
+            for s in (0, 180):
+                a[1].axvline((np.degrees(np.arctan2(u[0], u[1])) + s) % 360, color=ORANGE, lw=1, ls="--")
+    lo, hi = np.nanpercentile(y, [2, 93])
+    a[1].set(xlabel="angle in the pattern (deg)", ylabel="q² × intensity (10⁻⁴)", ylim=(lo - .1 * (hi - lo),
+             hi + 1.2 * (hi - lo)), title="ring between the dotted circles", xticks=range(0, 361, 60))
+    n = [k for k in r.width if "control" not in k]
+    for i, k in enumerate(n):
+        w, l, u = (min(v / 10, 1e4) for v in r.width[k])
+        a[2].errorbar([w], [i], xerr=[[w - l], [max(u - w, 0)]], fmt="o", color=BLUE, ms=9, capsize=4)
+    a[2].set_yticks(range(len(n)), [f"width along {k}" for k in n])
+    if fit is not None:
+        from .shape import predicted_width
+        a[2].axvline(predicted_width(*fit) / 10, color=ORANGE, lw=2, label="cubes with the fitted thicknesses")
+        a[2].legend(frameon=False, loc="upper right")
+    a[2].set(xlabel="nm", ylim=(-.7, len(n) + .2), title="mean particle width from the streaks")
+    a[2].set_xlim(0, max(200, 1.1 * min(400, max([r.width[k][2] / 10 for k in n if np.isfinite(r.width[k][2])] or [1]))))
+    for x in a[1:]:
+        x.spines[["top", "right"]].set_visible(False)
+    return f
+
+
 class App:
     def __init__(self, data_dir=None, work_dir=None, server_mode=False, secure=True, allowed_hosts=None,
                  trusted_hosts=None):
@@ -220,10 +310,20 @@ class App:
     def _preset(self, c):
         if c["new"] == "MgO":
             self.w_zone.value, self.w_g1.value, self.w_g2.value = "0 0 1", "2 0 0", "0 2 0"
+            self.w_mode.value = "2d"
         elif c["new"] == "beta-Ga2O3":
             self.w_zone.value, self.w_g1.value, self.w_g2.value = "0 1 0", "2 0 0", "0 0 1"
+            self.w_mode.value = "2d"
+        elif c["new"] == "Bi2Se3":
+            self.w_zone.value, self.w_g1.value, self.w_g2.value = "0 0 1", "1 0 0", "0 1 0"
+            self.w_mode.value, self.w_gmax.value, self.m_gmax.value = "film", 1.3, 1.3
+            self.m_s1.value, self.m_s2.value = 0.03, 0.08
+        elif c["new"] == "K2Nb14O36":
+            self.w_zone.value, self.w_g1.value, self.w_g2.value = "0 0 1", "1 0 0", "0 1 0"
+            self.w_mode.value, self.w_gmax.value, self.m_gmax.value = "crystal", 0.9, 0.75
+            self.m_s1.value, self.m_s2.value, self.m_t.value = 0.004, 0.015, 1350
 
-    def frame(self):
+    def frame(self, oriented=True):
         if self.w_crystal.value == "CIF file":
             v = self.w_cif.value
             if not v:
@@ -235,7 +335,11 @@ class App:
             c = cr.Crystal.from_file(p)
         else:
             c = cr.PRESETS[self.w_crystal.value]()
-        return cr.Frame(c.scaled(self.w_u.value), _floats(self.w_zone.value, 3), _hkl(self.w_g1.value))
+        c = c.scaled(self.w_u.value)
+        f = self.inten.meta.get("frame") if self.inten is not None else None
+        if f and oriented:                                     # three-dimensional data carry their orientation
+            return cr.Frame.from_dict(c, f)
+        return cr.Frame(c, _floats(self.w_zone.value, 3), _hkl(self.w_g1.value))
 
     def client(self):
         return NomadClient(self.w_url.value, self.w_token.value)
@@ -297,6 +401,11 @@ class App:
 
     # ================================================================== 2 intensities
     def _tab_extract(self):
+        self.w_mode = W.Dropdown(options=[("one zone axis (2D lattice)", "2d"), ("3D lattice from the peaks", "crystal"),
+                                          ("3D, thin film (rods)", "film")], value="2d", description="lattice", style=S,
+                                 layout=_lay())
+        self.w_smax = _num(0.012, "3D: reach |s| (1/Å)")
+        self.w_film = _num(60.0, "3D film: thickness (Å)")
         self.w_gmax = _num(3.6, "largest |g| (1/Å)")
         self.w_beam = _text("", "direct beam (row col)", placeholder="automatic")
         self.w_basis = _text("", "basis in pixels", placeholder="automatic; r c; r c")
@@ -315,16 +424,22 @@ class App:
         self.w_shape = W.HTML()
         b = W.HBox([self._button("preview", self._preview, self.s_ext, "search"),
                     self._button("extract all patterns", self._extract, self.s_ext, "cogs", "primary"),
-                    self._button("store in NOMAD", self._store, self.s_ext, "cloud-upload")])
+                    self._button("particle shape", self._shape, self.s_ext, "cube", width="150px"),
+                    self._button("store in NOMAD", self._store, self.s_ext, "cloud-upload", width="170px")])
+        self.i_shape = self._image()
         up = W.FileUpload(accept=".npz", multiple=False, description="load intensities", layout=_lay("230px"))
         up.observe(lambda c: self._load_int(c["new"]), "value")
         return W.VBox([
             W.HTML("Every reflection is summed inside an aperture; the diffuse background is a plane fitted to a ring "
                    "around it. For <b>small crystals</b> the shape transform belongs to the Bragg intensity, and its "
                    "streaks along the face normals are kept out of the ring."),
-            W.HBox([W.VBox([self.w_gmax, self.w_enc, self.w_rin, self.w_ring, self.w_facets, self.w_tails]),
-                    W.VBox([self.w_beam, self.w_basis, self.w_lag, self.w_step, self.w_prof, self.w_dist])]),
-            b, up, self.s_ext, self.i_prep, self.w_shape, self.i_maps])
+            W.HTML("<b>3D</b>: with a large cell along the beam or a tilted crystal, the reflections belong to several Laue "
+                   "zones. Every peak is then lifted to three dimensions with the beam tilt at which it appears, and the "
+                   "known cell is fitted to this point cloud."),
+            W.HBox([W.VBox([self.w_mode, self.w_gmax, self.w_enc, self.w_rin, self.w_ring, self.w_facets, self.w_tails]),
+                    W.VBox([self.w_beam, self.w_basis, self.w_lag, self.w_smax, self.w_film, self.w_step, self.w_prof,
+                            self.w_dist])]),
+            b, up, self.s_ext, self.i_prep, self.w_shape, self.i_shape, self.i_maps])
 
     def settings(self):
         lag = self.w_lag.value.strip()
@@ -337,6 +452,12 @@ class App:
             tails=_vectors(self.w_tails.value, 2), distortion=self.w_dist.value,
             lag="auto" if lag in ("", "auto") else float(lag))
 
+    def settings3d(self):
+        from .pipeline3d import Settings3D
+        return Settings3D(mode=self.w_mode.value, gmax=self.w_gmax.value, s_max=self.w_smax.value,
+                          beam=_floats(self.w_beam.value, 2) if self.w_beam.value.strip() else (),
+                          g1=_hkl(self.w_g1.value), g2=_hkl(self.w_g2.value), thickness=self.w_film.value)
+
     def _need(self, v, text):
         if v is None:
             raise ValueError(text)
@@ -344,6 +465,9 @@ class App:
 
     def _preview(self):
         d = Subset(self._need(self.data, "open a data set first (tab 1)"), max(1, self.w_step.value))
+        if self.w_mode.value == "crystal":
+            raise ValueError("the 3D lattice needs the peaks of all patterns: use 'extract all patterns'")
+        self.inten = None
         st = pl.prepare(d, self.frame(), self.settings(), self.task.progress)
         self._show_state(st, "Preview")
 
@@ -375,11 +499,59 @@ class App:
 
     def _extract(self):
         d = self._need(self.data, "open a data set first (tab 1)")
-        fr, s = self.frame(), self.settings()
+        if self.w_mode.value != "2d":
+            return self._extract3d(d)
+        fr, s = self.frame(False), self.settings()
         self.inten, self.state = pl.run(d, fr, s, self.task.progress, self.task.stop)
         self._show_state(self.state, "Extracted")
         self.inten.save(os.path.join(self.work_dir, "intensities.npz"))
         self._maps()
+
+    def _extract3d(self, d):
+        from .pipeline3d import run3d
+        c = self.frame(False).crystal
+        self.inten, self.state = run3d(d, c, self.settings3d(), self.task.progress, self.task.stop)
+        self.inten.save(os.path.join(self.work_dir, "intensities.npz"))
+        for n in self.state.notes:
+            self.log(n)
+        self._say(self.s_ext, "Extracted: " + "; ".join(self.state.notes))
+        self._show(self.i_prep, figure3d(self.state, self.inten, self.frame()))
+        self._maps()
+
+    def _shape(self):
+        """Particle shape from the streaks of the mean spot (tab 2, after preview or extraction)."""
+        from . import shape as sh
+        d = self._need(self.data, "open a data set first (tab 1)")
+        st = self._need(self.state, "run 'extract all patterns' first")
+        s, fr = self.settings(), self.frame(False)
+        if not s.facets:
+            raise ValueError("enter the face normals (hkl) of the particle")
+        n = max(1, len(d) // 650)
+        if getattr(st, "spots", None) is None:
+            st.spots = sh.deep_profile(d, st.centres if len(st.centres) == len(d) else np.tile(st.centres.mean(0),
+                                       (len(d), 1)), st.offsets, 36, frames=np.arange(0, len(d), n),
+                                       saturation=min(5e4, st.options.saturation), progress=self.task.progress)
+        S_, _, yy, xx = st.spots
+        e = fr.g([s.g1, s.g2])[:, :2]
+        scale = np.sqrt(abs(np.linalg.det(e) / np.linalg.det(st.basis)))
+        name = lambda h: "[" + " ".join(map(str, h)) + "]"
+        u = {name(h): ex.in_plane([h], s.g1, s.g2)[0] @ st.basis for h in s.facets}
+        if len(s.facets) > 1:                                          # control: no face expected
+            h = tuple(2 * np.array(s.facets[0]) + s.facets[1])
+            u[name(h) + " (control)"] = ex.in_plane([h], s.g1, s.g2)[0] @ st.basis
+        r = sh.streak_widths(S_, yy, xx, scale, u, tails=s.tails)
+        fit = None
+        if self.fit is not None:
+            q = self.fit.result()
+            fit = (q["thickness_nodes"], q["thickness_shares"])
+        self._show(self.i_shape, shape_figure(r, u, scale, fit))
+        t = "; ".join("%s %s nm" % (k, "no streak" if not np.isfinite(v[0]) else "%.0f (%.0f - %s)" % (
+            v[0] / 10, v[1] / 10, "%.0f" % (v[2] / 10) if np.isfinite(v[2]) else "∞")) for k, v in r.width.items())
+        if fit is not None:
+            t += (f". Cubes with the fitted thickness distribution would show {sh.predicted_width(*fit) / 10:.0f} nm "
+                  f"(mean thickness {float(np.sum(fit[0] * fit[1])) / 10:.0f} nm)")
+        self._say(self.s_ext, "Mean lateral width from the streaks: " + t)
+        self.log("particle shape: " + t)
 
     def _load_int(self, v):
         if not v:
@@ -452,6 +624,11 @@ class App:
         self.m_epochs, self.m_lr = _int(100, "epochs"), _num(0.02, "step (relative to |U|)")
         self.m_scale = dd([("one per pattern", "pattern"), ("one for all", "global")], "pattern", "intensity scale")
         self.m_rel, self.m_floor = _num(0.1, "relative error"), _num(0.002, "error floor (rel.)")
+        self.m_s1, self.m_s2 = _num(0.004, "3D, strong: |s| ≤ (1/Å)"), _num(0.015, "3D, weak: |s| ≤ (1/Å)")
+        self.m_conv = _num(0.0, "convergence (mrad)")
+        self.m_convfit = W.Checkbox(value=True, description="refine the convergence angle (if > 0)", indent=False)
+        self.m_kin = _num(0.0, "kinematic weights until")
+        self.m_twin = dd([("none", ""), ("180° about the normal", "-1 0 0; 0 -1 0; 0 0 1")], "", "twin domains")
         self.m_ft = _num(0.3, "tilt error/frame (mrad)")
         self.m_gdata = _num(0.0, "compare |g| ≤ (0: all)")
         self.s_fit, self.i_fit, self.i_cmp = W.HTML(), self._image(), self._image()
@@ -465,7 +642,11 @@ class App:
                    "many starts belong on the cluster (tab 4)."),
             W.HBox([W.VBox([self.m_gmax, self.m_cs, self.m_cw, self.m_method, self.m_abs, self.m_centro]),
                     W.VBox([self.m_start, self.m_t, self.m_nodes, self.m_scale, self.m_ft, self.m_gdata]),
-                    W.VBox([self.m_epochs, self.m_lr, self.m_rel, self.m_floor])]),
+                    W.VBox([self.m_epochs, self.m_lr, self.m_rel, self.m_floor, self.m_kin, self.m_conv, self.m_convfit]),
+                    W.VBox([self.m_s1, self.m_s2, self.m_twin])]),
+            W.HTML("<small><b>kinematic weights</b>: share of the epochs (0 to 1) in which intensities with little multiple "
+                   "scattering count more (1/C₂, after G. Kornilov); helps fits that start from random phases. "
+                   "<b>convergence</b>: semi-angle of the illumination; 0 = parallel, otherwise four times slower.</small>"),
             b, self.s_fit, self.i_fit, self.i_cmp])
 
     def options(self):
@@ -473,12 +654,20 @@ class App:
         from .model import ModelOptions
         e = self.inten.meta.get("energy_eV", 2e5) if self.inten is not None else \
             (self.data.energy_eV if self.data is not None else 2e5)
-        mo = ModelOptions(energy_eV=e, gmax=self.m_gmax.value, selection="coupling", c_strong=self.m_cs.value,
+        m3 = self.inten.meta if self.inten is not None else {}
+        three = bool(m3.get("frame")) or self.w_mode.value != "2d"
+        mo = ModelOptions(energy_eV=e, gmax=self.m_gmax.value, selection="excitation" if three else "coupling",
+                          s_strong=self.m_s1.value, s_weak=self.m_s2.value, laue=three,
+                          rods=bool(m3.get("rods")) or self.w_mode.value == "film", convergence=self.m_conv.value,
+                          twins=(_vectors(self.m_twin.value, 3),) if self.m_twin.value else (),
+                          chunk=64 if three else 128, c_strong=self.m_cs.value,
                           c_weak=self.m_cw.value, method=self.m_method.value, absorption=self.m_abs.value,
                           centro=self.m_centro.value, thickness_nodes=_floats(self.m_nodes.value))
         fo = FitOptions(epochs=self.m_epochs.value, lr=self.m_lr.value, scale=self.m_scale.value,
                         rel_error=self.m_rel.value, floor=self.m_floor.value, g_data=self.m_gdata.value,
-                        start=self.m_start.value, frame_tilt=self.m_ft.value, refine_tilt_map=True)
+                        start=self.m_start.value, frame_tilt=self.m_ft.value, refine_tilt_map=True,
+                        refine_convergence=self.m_convfit.value and self.m_conv.value > 0,
+                        kinematic_weight=self.m_kin.value)
         return mo, fo
 
     def _fit_object(self):
@@ -522,17 +711,10 @@ class App:
         r = dict(name="fit", z=z, meta=json.loads(str(z["meta"])))
         self._show(self.i_fit, jb.figure([r], self.frame()))
         self._say(self.s_fit, f"epoch {f.epoch}: misfit {f.history[-1][0]:.3f}, R {100 * f.history[-1][1]:.1f} %, mean "
-                              f"thickness {f.history[-1][2] / 10:.1f} nm; correlation with the structure model "
-                              f"{r['meta']['cc']:.3f}")
-        Im = f.model.simulate()
-        w, Io = f.w.cpu().numpy(), f.I_np
-        s = (w * Io * Im).sum(1) / np.maximum((w * Im * Im).sum(1), 1e-20) if f.o.scale == "pattern" else \
-            np.full(len(Im), f.s or 1.0)
-        look = {tuple(h): j for j, h in enumerate(f.model.hkl)}
-        M = np.zeros(self.inten.I.shape)
-        for j, h in enumerate(self.inten.hkl):
-            if tuple(h) in look:
-                M[:, j] = Im[:, look[tuple(h)]] * s * f.norm
+                              f"thickness {f.history[-1][2] / 10:.1f} nm" + (
+                                  f", convergence {r['meta']['convergence']:.2f} mrad" if f.model.opt.convergence else "")
+                              + f"; correlation with the structure model {r['meta']['cc']:.3f}")
+        M = np.nan_to_num(f.on_data())
         self._maps(M, self.i_cmp)
 
     # ================================================================== 4 cluster
@@ -601,12 +783,15 @@ class App:
                   time_fit=self.h_time.value.strip(), max_parallel=self.h_par.value, modules=self.h_mod.value.strip(),
                   venv=self.h_venv.value.strip(), email=self.h_mail.value.strip())
         s = self.settings()
-        if raw and self.state is not None:                    # what was found here is used on the cluster, too
+        three = raw and self.w_mode.value != "2d"
+        if raw and not three and self.state is not None:                    # what was found here is used on the cluster, too
             s.beam = tuple(self.state.centres.mean(0))
             s.basis = tuple(map(tuple, self.state.basis))
         return jb.make_config(name, fr.crystal, fr.zone, fr.gx, self.m_t.value, mo, fo, runs,
                               data=dict(files=[dict(upload_id=u, path=p) for u, p in self.sources]) if raw else None,
                               extraction=s if raw else None, intensities=None if raw else "intensities.npz", slurm=sl,
+                              extraction3d=self.settings3d() if three else None,
+                              frame=self.inten.meta.get("frame") if self.inten is not None and not raw else None,
                               nomad=dict(api=self.client().url, upload_id=self._target(), folder="hpc_jobs/" + name))
 
     def _stage(self):

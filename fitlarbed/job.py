@@ -75,13 +75,14 @@ echo "submitted report: $J"
 
 # ---------------------------------------------------------------------------------------------- configuration
 def make_config(name, crystal, zone, gx, thickness, model, fit, runs, data=None, extraction=None, intensities=None,
-                slurm=None, nomad=None):
+                slurm=None, nomad=None, frame=None, extraction3d=None):
     """data: dict(files=[dict(upload_id, path)]) for raw data that the cluster pulls from NOMAD, or intensities: name
     of an .npz in the job folder.  runs: list of dicts that override the fit options (start, seed, g_data, ...);
     "structure_scale" multiplies the start values of a known structure, "thickness" the start thickness."""
     d = lambda o: asdict(o) if hasattr(o, "__dataclass_fields__") else dict(o or {})
     return dict(version=1, name=name, crystal=crystal.to_dict(), zone=list(map(float, zone)), gx=list(map(float, gx)),
                 thickness=float(thickness), data=data, extraction=d(extraction) if extraction is not None else None,
+                frame=frame, extraction3d=d(extraction3d) if extraction3d is not None else None,
                 intensities=intensities, model=d(model), fit=d(fit), runs=list(runs),
                 slurm=dict(SLURM_DEFAULTS, **(slurm or {})), nomad=nomad)
 
@@ -97,8 +98,11 @@ def _p(c, *a):
     return os.path.join(c["_dir"], *a)
 
 
-def frame_of(c):
-    return cr.Frame(cr.Crystal.from_dict(c["crystal"]), tuple(c["zone"]), tuple(c["gx"]))
+def frame_of(c, inten=None):
+    """Frame of the job; three-dimensional data sets carry their orientation with them."""
+    x = cr.Crystal.from_dict(c["crystal"])
+    f = (inten.meta.get("frame") if inten is not None else None) or c.get("frame")
+    return cr.Frame.from_dict(x, f) if f else cr.Frame(x, tuple(c["zone"]), tuple(c["gx"]))
 
 
 def _tuples(d, cls):
@@ -218,7 +222,11 @@ def run_extract(c, log=print):
         if f >= 1 or time.time() - last[0] > 20:
             last[0] = time.time()
             log(f"{100 * f:3.0f} % {t}", flush=True)
-    r, st = run(data, frame_of(c), _tuples(c["extraction"], ExtractSettings), prog)
+    if c.get("extraction3d"):
+        from .pipeline3d import Settings3D, run3d
+        r, st = run3d(data, cr.Crystal.from_dict(c["crystal"]), _tuples(c["extraction3d"], Settings3D), prog)
+    else:
+        r, st = run(data, frame_of(c), _tuples(c["extraction"], ExtractSettings), prog)
     for n in st.notes:
         log(n)
     r.save(out + ".part.npz")
@@ -246,7 +254,7 @@ def run_fit(c, k, log=print, device=None, epochs=None):
     fo = _tuples({**c["fit"], **{q: v for q, v in r.items() if q in FitOptions.__dataclass_fields__}}, FitOptions)
     if epochs:
         fo.epochs = epochs
-    f = Fit(frame_of(c), inten, mo, fo, float(r.get("thickness", c["thickness"])), device)
+    f = Fit(frame_of(c, inten), inten, mo, fo, float(r.get("thickness", c["thickness"])), device)
     if r.get("structure_scale"):
         f.set_u(f.u_start * float(r["structure_scale"]))
     if os.path.exists(ck):
@@ -336,7 +344,9 @@ def run_report(c, log=print):
     if not runs:
         log("no results yet")
         return None
-    frame, d = frame_of(c), _p(c, "report")
+    f3 = runs[0]["meta"].get("frame")
+    frame = cr.Frame.from_dict(cr.Crystal.from_dict(c["crystal"]), f3) if f3 else frame_of(c)
+    d = _p(c, "report")
     os.makedirs(d, exist_ok=True)
     rows = [dict(run=r["name"], chi2=r["chi2"], R=r["R"], epochs=r["epochs"], thickness=r["meta"]["thickness"],
                  cc_model=r["meta"]["cc"], shells=r["meta"]["shells"]) for r in runs]

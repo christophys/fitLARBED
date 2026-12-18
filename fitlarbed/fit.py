@@ -35,6 +35,8 @@ class FitOptions:
     frame_tilt: float = 0.0           # > 0: tilt of every frame refined, prior sigma in mrad
     seed: int = 0
     robust: float = 0.0               # > 0: Geman-McClure limit in units of sigma
+    refine_convergence: bool = False  # semi-angle of the illumination (model option convergence > 0 is the start)
+    kinematic_weight: float = 0.0     # fraction of the epochs in which weakly dynamical intensities weigh more
 
 
 def kinematic_start(model, I, use, rng, centro):
@@ -42,7 +44,7 @@ def kinematic_start(model, I, use, rng, centro):
     (signs for centrosymmetric crystals); reflections without data: expected magnitude times 0.3."""
     s = np.abs(model.excitation())
     w = use & (s < 0.01)
-    k = (np.where(w, I, 0).sum(0) / np.maximum(w.sum(0), 1)) ** .5
+    k = np.maximum(np.where(w, I, 0).sum(0) / np.maximum(w.sum(0), 1), 0) ** .5
     seen = w.sum(0) >= 3
     look = {tuple(h): i for i, h in enumerate(model.uhkl)}
     mag = np.full((len(model.uhkl), 2), np.nan)
@@ -58,6 +60,36 @@ def kinematic_start(model, I, use, rng, centro):
     m = np.where(has, m, 0.3 * model.env)
     ph = rng.integers(0, 2, len(m)) * np.pi if centro else rng.uniform(0, 2 * np.pi, len(m))
     return m * np.exp(1j * ph)
+
+
+def second_order(model, thickness, chunk=64):
+    """Strength of multiple scattering (patterns, reflections): the largest coefficient C2 of the second-order terms
+    U_(g-h) U_h in the expansion of the diffracted amplitude, over all intermediate beams h.
+
+    C2 = |T^2 exp[0, T a_h, T a_g]| (second divided difference, a = A_gg, T = i pi t / K_n).  G. Kornilov weights the
+    intensities in larbed-ann with 1 / C2 (option expCoeff): intensities far from the Bragg condition, which are
+    nearly kinematic, then guide the fit.  Neglected reflections get NaN."""
+    s = model.excitation() * 2 * model.K                        # A_gg
+    k = cr.directions(model.tilts) @ model.normal.cpu().numpy()
+    cat, out = model.category(), np.full(s.shape, np.nan)
+    for p in range(len(s)):
+        j = np.flatnonzero(cat[p])
+        x = 1j * np.pi * thickness / (model.K * k[p]) * s[p, j]
+        e = np.exp(x)
+
+        def first(a, ea):                                      # exp[0, a]
+            small = np.abs(a) < 1e-4
+            return np.where(small, 1 + a / 2, (ea - 1) / np.where(small, 1, a))
+        f0 = first(x, e)
+        d = x[:, None] - x[None]
+        near = np.abs(d) < 1e-4
+        with np.errstate(all="ignore"):
+            c = (f0[:, None] - f0[None]) / np.where(near, 1, d)
+            z = np.where(np.abs(x) < 1e-4, 1, x)
+            same = np.where(np.abs(x) < 1e-4, .5, (e * (x - 1) + 1) / z ** 2)
+        c = np.where(near, (same[:, None] + same[None]) / 2, c)
+        out[p, j] = np.abs(c).max(0)
+    return out * (np.pi * thickness / model.K) ** 2
 
 
 def align_origin(u, ref, hkl, zone):
@@ -104,12 +136,26 @@ class Fit:
         m, dev = self.model, self.model.dev
         look = {tuple(h): j for j, h in enumerate(inten.hkl)}
         col = np.array([look.get(tuple(h), -1) for h in m.hkl])
+        cat = m.category()
+        if mopt.rods:                                        # one comparison per rod, at its first reflection
+            n = frame.normal
+            tr = lambda h: (lambda g: g - (g @ n)[:, None] * n)(frame.g(h))
+            from scipy.spatial import cKDTree
+            d, j = cKDTree(tr(inten.hkl)).query(tr(m.hkl))
+            first = np.zeros(len(m.hkl), bool)
+            first[np.unique(m.rod, return_index=True)[1]] = True
+            col = np.where((d < 2e-3) & first, j, -1)
+            best = np.zeros((len(m.tilts), m.rod.max() + 1), cat.dtype)
+            np.maximum.at(best.T, m.rod, cat.T)
+            cat = best[:, m.rod]
+        self.col = col
         I = np.where(col >= 0, inten.I[:, col], 0.0)
         sg = np.where(col >= 0, inten.sigma[:, col], 1.0)
-        use = np.where(col >= 0, inten.valid[:, col], False) & (m.category() > 0) & np.isfinite(I) & np.isfinite(sg)
+        use = np.where(col >= 0, inten.valid[:, col], False) & (cat > 0) & np.isfinite(I) & np.isfinite(sg)
         if not fopt.use_000:
             use[:, 0] = False
-        g = np.linalg.norm(frame.g(m.hkl), axis=1)
+        g = np.linalg.norm(frame.g(m.hkl) - (frame.g(m.hkl) @ frame.normal)[:, None] * frame.normal
+                           if mopt.rods else frame.g(m.hkl), axis=1)
         if fopt.g_data:
             use &= g <= fopt.g_data
         if fopt.s_data:
@@ -121,6 +167,17 @@ class Fit:
         w = use / (sg ** 2 + (fopt.rel_error * I) ** 2 + fopt.floor ** 2)
         f = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=dev)
         self.I, self.w, self.use, self.n_obs = f(I), f(w), use, int(use.sum())
+        self.kin = None
+        if fopt.kinematic_weight > 0:
+            c2 = second_order(m, self.mean_thickness())
+            if mopt.rods:                                    # smallest value of the rod's reflections
+                q = np.full((len(c2), m.rod.max() + 1), np.inf)
+                np.minimum.at(q.T, m.rod, np.where(np.isfinite(c2), c2, np.inf).T)
+                c2 = q[:, m.rod]
+            k = np.where(use & np.isfinite(c2), 1 / np.maximum(c2, 1e-12), 0)
+            lim = np.quantile(k[use], 0.99)
+            k = np.minimum(k, lim)
+            self.kin = f(k * (w * use).sum() / max((w * k).sum(), 1e-30))        # same total weight
         self.I_np, self.epoch, self.s, self.history = I, 0, None, []
         rng = np.random.default_rng(fopt.seed)
         if fopt.start == "structure":
@@ -147,11 +204,15 @@ class Fit:
         m.offset.requires_grad_(o.refine_offset)
         m.dtilt.requires_grad_(o.frame_tilt > 0)
         m.tmap.requires_grad_(o.refine_tilt_map)
+        m.twin_logit.requires_grad_(len(m.D) > 1)
+        m.log_conv.requires_grad_(o.refine_convergence and m.opt.convergence > 0)
         gr = [dict(params=[p for p in (m.x, m.xa) if p.requires_grad], lr=o.lr),
               dict(params=[p for p in (m.log_t, m.log_spread) if p.requires_grad], lr=o.lr_geometry * 0.2),
               dict(params=[p for p in (m.log_w,) if p.requires_grad], lr=o.lr_geometry * 5),
               dict(params=[p for p in (m.kappa, m.offset) if p.requires_grad], lr=o.lr_geometry),
               dict(params=[p for p in (m.dtilt,) if p.requires_grad], lr=o.lr_geometry),
+              dict(params=[p for p in (m.twin_logit,) if p.requires_grad], lr=o.lr_geometry * 5),
+              dict(params=[p for p in (m.log_conv,) if p.requires_grad], lr=o.lr_geometry * 2),
               dict(params=[p for p in (m.tmap,) if p.requires_grad], lr=o.lr_geometry * 0.1)]
         self.opt = torch.optim.Adam([g for g in gr if g["params"]])
         self.lr0 = [g["lr"] for g in self.opt.param_groups]
@@ -159,6 +220,9 @@ class Fit:
     def _misfit(self, p, sums):
         """Sum of weighted squares of the patterns p with the current scale."""
         Im, Io, w = self.model.intensities(p), self.I[p], self.w[p]
+        if self.kin is not None:
+            b = min(1.0, self.epoch / max(self.o.kinematic_weight * self.o.epochs, 1e-9))     # slides to uniform
+            w = w * ((1 - b) * self.kin[p] + b)
         if self.o.scale == "pattern":
             s = ((w * Io * Im).sum(1) / (w * Im * Im).sum(1).clamp_min(1e-20))[:, None]
         else:
@@ -232,6 +296,16 @@ class Fit:
         return self
 
     # ------------------------------------------------------------------ results
+    def on_data(self):
+        """Fitted intensities in the layout and on the scale of the data (patterns, reflections); NaN: not modelled."""
+        Im, w, Io = self.model.simulate(), self.w.cpu().numpy(), self.I_np
+        s = ((w * Io * Im).sum(1) / np.maximum((w * Im * Im).sum(1), 1e-20))[:, None] if self.o.scale == "pattern" else \
+            (self.s or 1.0)
+        M = np.full(self.inten.I.shape, np.nan)
+        j = np.flatnonzero(self.col >= 0)
+        M[:, self.col[j]] = (Im * s * self.norm)[:, j]
+        return M
+
     def result(self):
         m = self.model
         rows = None
@@ -245,15 +319,16 @@ class Fit:
                     thickness_nodes=th[0].cpu().numpy(), thickness_shares=th[1].cpu().numpy(),
                     spread=float(torch.exp(m.log_spread.detach())) if m.opt.thickness_points > 1 else 0.0,
                     offset=m.offset.detach().cpu().numpy(), dtilt=m.dtilt.detach().cpu().numpy(), tmap=m.tmap.detach().cpu().numpy(),
-                    kappa=float(m.kappa.detach()), scale=float(self.s or 0) * self.norm, n_obs=self.n_obs)
+                    convergence=float(torch.exp(m.log_conv.detach())) if m.opt.convergence > 0 else 0.0,
+                    twin_shares=m.shares().detach().cpu().numpy(), kappa=float(m.kappa.detach()), scale=float(self.s or 0) * self.norm, n_obs=self.n_obs)
 
     def save(self, path):
         r = self.result()
-        meta = {k: r.pop(k) for k in ("shells", "cc", "thickness", "spread", "kappa", "scale",
+        meta = {k: r.pop(k) for k in ("shells", "cc", "thickness", "spread", "kappa", "scale", "convergence",
                                       "n_obs")}
         meta.update(epoch=self.epoch, model=asdict(self.model.opt), fit=asdict(self.o),
                     crystal=self.frame.crystal.to_dict(), zone=list(map(float, self.frame.zone)),
-                    gx=list(map(float, self.frame.gx)), norm=self.norm, s=self.s)
+                    gx=list(map(float, self.frame.gx)), frame=self.frame.to_dict(), norm=self.norm, s=self.s)
         st = {"p_" + k: v.detach().cpu().numpy() for k, v in self.model.named_parameters()}
         tmp = str(path) + ".part.npz"
         np.savez_compressed(tmp, meta=json.dumps(meta), **r, **st)

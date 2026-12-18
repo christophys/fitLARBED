@@ -80,6 +80,9 @@ class Series:
             self.tilts = np.array([[d.get("tiltX_mrad" if mrad else "tiltX", np.nan),
                                     d.get("tiltY_mrad" if mrad else "tiltY", np.nan)] for d in f], float)
             self.nominal = np.array([[d.get("tiltX", np.nan), d.get("tiltY", np.nan)] for d in f], float)
+        g = self.data.parent
+        if self.tilts is None and "tilt_x" in g and "tilt_y" in g and len(g["tilt_x"]) == n:
+            self.tilts = self.nominal = np.stack([g["tilt_x"][()], g["tilt_y"][()]], 1).astype(float)
         self.energy_eV = None
         for p in ("entry1/measurement/event1/instrument/ebeam_column/electron_source/voltage",):
             if p in self.h:
