@@ -39,6 +39,7 @@ def _q(path):
     return urllib.parse.quote(str(path or "").strip("/"))
 
 
+BUSY = ("blocked by another process", "currently being processed", "already running")
 JOB_SCOPES = ["uploads:read", "uploads:write"]
 
 
@@ -59,11 +60,12 @@ def token_days_left(token):
 class Api:
     """NOMAD API v1 (urllib only) with retries: network errors, 5xx, 429 and "upload is being processed"."""
 
-    def __init__(self, url, token, timeout=600, retries=6, log=None, opener=None):
+    def __init__(self, url, token, timeout=600, retries=6, log=None, opener=None, busy_wait=1800):
         self.url = str(url).rstrip("/")
         self.token = str(token or "").strip()
         self.timeout = timeout
         self.retries = retries
+        self.busy_wait = busy_wait                            # s; how long to wait for another process of the upload
         self.log = log or (lambda m: None)
         self.opener = opener or urllib.request.urlopen
 
@@ -72,8 +74,9 @@ class Api:
         hdr = {"Accept": "*/*" if raw else "application/json", "Authorization": "Bearer " + self.token}
         if data is not None:
             hdr["Content-Type"] = ctype
-        delay = 5.0
-        for attempt in range(self.retries + 1):
+        delay, attempt, t0 = 5.0, -1, time.time()
+        while True:
+            attempt += 1
             req = urllib.request.Request(self.url + path + q, data=data, headers=hdr, method=method)
             try:
                 with self.opener(req, timeout=self.timeout) as r:
@@ -84,9 +87,14 @@ class Api:
                     detail = e.read().decode(errors="replace")[:400]
                 except Exception:  # noqa: BLE001
                     detail = ""
-                busy = e.code == 400 and ("process" in detail.lower() or "running" in detail.lower())
-                if (e.code >= 500 or e.code == 429 or busy) and attempt < self.retries:
-                    self.log("NOMAD %s (%d), retrying in %.0f s" % (method, e.code, delay))
+                if e.code in (400, 409) and any(b in detail.lower() for b in BUSY):
+                    if time.time() - t0 < self.busy_wait:     # another process works on this upload: wait for it
+                        self.log("NOMAD is still processing this upload, next attempt in %.0f s" % min(delay, 30))
+                        time.sleep(min(delay, 30))
+                        delay *= 2
+                        continue
+                elif (e.code >= 500 or e.code == 429) and attempt < self.retries:
+                    self.log("NOMAD %s (%d: %s), retrying in %.0f s" % (method, e.code, detail[:120], delay))
                     time.sleep(delay)
                     delay = min(delay * 2, 300)
                     continue
@@ -101,8 +109,6 @@ class Api:
                     delay = min(delay * 2, 300)
                     continue
                 raise TransferError("NOMAD is not reachable (%s)" % (getattr(e, "reason", e),))
-        raise TransferError("NOMAD request failed")
-
     # ------------------------------------------------------------------ reading
     def stat(self, upload_id, path):
         """Size of a file, or None if it does not exist / is a folder."""
@@ -196,9 +202,29 @@ class Api:
 
     # ------------------------------------------------------------------ writing
     def put(self, upload_id, folder, name, data):
-        """One request: a zip is extracted into folder by NOMAD, any other file is stored as it is."""
-        p = {"file_name": name, "wait_for_processing": "true"}
-        return self.request("PUT", "/uploads/%s/raw/%s" % (_q(upload_id), _q(folder)), p, data=data)
+        """One request: a zip is extracted into folder by NOMAD, any other file is stored as it is.
+
+        NOMAD answers at once and stores the file in a background process; this waits until it is done (the option
+        wait_for_processing of NOMAD is of no use here: it is refused for zip files)."""
+        r = self.request("PUT", "/uploads/%s/raw/%s" % (_q(upload_id), _q(folder)), {"file_name": name}, data=data)
+        self.wait(upload_id)
+        return r
+
+    def wait(self, upload_id):
+        """Wait until NOMAD has finished processing the upload; an error if that failed."""
+        t0, delay = time.time(), 0.5
+        while True:
+            d = self.request("GET", "/uploads/%s" % _q(upload_id)).get("data") or {}
+            if not d.get("process_running"):
+                break
+            if time.time() - t0 > self.busy_wait:
+                raise TransferError("NOMAD is still processing the upload after %.0f min (%s)" % (
+                    self.busy_wait / 60, d.get("last_status_message") or d.get("current_process") or ""))
+            time.sleep(delay)
+            delay = min(delay * 1.5, 10)
+        if str(d.get("process_status", "")).upper() == "FAILURE":
+            raise TransferError("NOMAD could not process the files: " + "; ".join(map(str, d.get("errors") or [
+                d.get("last_status_message") or "no reason given"]))[:400])
 
 
 # ---------------------------------------------------------------------------------------------- download
