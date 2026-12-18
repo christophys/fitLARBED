@@ -315,7 +315,7 @@ def figure(runs, frame):
     ax = f.subplots(1, 3)
     for r in runs[::-1]:
         ax[0].semilogy(r["z"]["history"][:, 0], color=blue if r is runs[0] else grey, lw=2 if r is runs[0] else 1)
-    ax[0].set(xlabel="epoch", ylabel="misfit (chi2)", title=f"Best of {len(runs)}: {runs[0]['name']}")
+    ax[0].set(xlabel="epoch", ylabel="misfit (chi2)", title="Misfit" if len(runs) == 1 else f"Best of {len(runs)}: {runs[0]['name']}")
     z = runs[0]["z"]
     g = np.linalg.norm(frame.g(z["hkl"]), axis=1)
     ax[1].plot(g, abs(z["u_model"]), "o", ms=7, mfc="none", mec=grey, label="structure model")

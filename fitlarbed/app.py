@@ -451,9 +451,9 @@ class App:
                            ("known structure", "structure"), ("fully random", "random")], "kinematic", "start")
         self.m_epochs, self.m_lr = _int(100, "epochs"), _num(0.02, "step (relative to |U|)")
         self.m_scale = dd([("one per pattern", "pattern"), ("one for all", "global")], "pattern", "intensity scale")
-        self.m_rel, self.m_floor = _num(0.1, "relative error"), _num(0.002, "error floor (of maximum)")
+        self.m_rel, self.m_floor = _num(0.1, "relative error"), _num(0.002, "error floor (rel.)")
         self.m_ft = _num(0.3, "tilt error/frame (mrad)")
-        self.m_gdata = _num(0.0, "compare only |g| ≤ (0 all)")
+        self.m_gdata = _num(0.0, "compare |g| ≤ (0: all)")
         self.s_fit, self.i_fit, self.i_cmp = W.HTML(), self._image(), self._image()
         b = W.HBox([self._button("count beams", self._count, self.s_fit, "calculator"),
                     self._button("scan thickness", self._scan, self.s_fit, "line-chart"),

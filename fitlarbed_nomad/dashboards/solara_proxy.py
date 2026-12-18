@@ -19,10 +19,11 @@ a child process, and the FastAPI app returned to NOMAD forwards HTTP requests an
   same Solara server, whichever worker serves a request).  If that process ends, another one takes over.
 
 The heavy computations of the app therefore run in a separate process and do not slow down the NOMAD API.
-This file is identical in the inlineHolo, fit4DSTEM and EMingest plugins.
+From the fit4DSTEM plugin (there without the fix of the duplicate Host header of the websocket).
 """
 import asyncio
 import atexit
+import inspect
 import os
 import tempfile
 import signal
@@ -198,7 +199,7 @@ def proxy_app(child: SolaraProcess, title="dashboard", extra_routes=None, start_
 
     def client():
         if state["client"] is None or state.get("port") != child.port:      # (port changes after a takeover)
-            state["client"] = httpx.AsyncClient(base_url=child.url, timeout=httpx.Timeout(300.0, connect=10.0))
+            state["client"] = httpx.AsyncClient(base_url=child.url, trust_env=False, timeout=httpx.Timeout(300.0, connect=10.0))
             state["port"] = child.port
         return state["client"]
 
@@ -232,10 +233,13 @@ def proxy_app(child: SolaraProcess, title="dashboard", extra_routes=None, start_
         host = ws.headers.get("host", "localhost")
         scheme = "https" if ws.url.scheme == "wss" else "http"
         url = f"ws://127.0.0.1:{child.port}/{path}" + (f"?{ws.url.query}" if ws.url.query else "")
-        hdrs = fwd_headers([(k, v) for k, v in ws.headers.items()], root, scheme, host)
+        hdrs = [(k, v) for k, v in fwd_headers(ws.headers.items(), root, scheme, host)
+                if k.lower() != "host"]       # websockets sends its own; recent uvicorn versions reject two Host headers
         protos = [p.strip() for p in ws.headers.get("sec-websocket-protocol", "").split(",") if p.strip()]
         try:
             kw = {"additional_headers": hdrs}
+            if "proxy" in inspect.signature(websockets.connect.__init__).parameters:
+                kw["proxy"] = None            # 127.0.0.1: never through a proxy of the environment
             try:
                 upstream = await websockets.connect(url, subprotocols=protos or None, max_size=None,
                                                     open_timeout=30, **kw)
