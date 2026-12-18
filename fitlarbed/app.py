@@ -1,0 +1,739 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Christoph T. Koch
+"""Dashboard (ipywidgets): raw LARBED patterns -> background-subtracted intensities -> structure factors, here or on
+a GPU cluster.  Runs in Jupyter / Voila, as a Solara app (webapp/solara_app.py) and inside NOMAD (fitlarbed_nomad)."""
+from __future__ import annotations
+
+import html
+import io
+import json
+import os
+import re
+import threading
+import time
+import traceback
+
+import ipywidgets as W
+import numpy as np
+
+from . import __version__
+from . import crystal as cr
+from . import extract as ex
+from . import job as jb
+from . import pipeline as pl
+from .io import LarbedData, tilt_step
+from .nomad import NomadClient, NomadError, RemoteFile
+
+S = {"description_width": "150px"}
+BLUE, ORANGE, GREY = "#257de0", "#f47230", "#9c9c9c"
+
+
+def _lay(w="340px"):
+    return W.Layout(width=w)
+
+
+def _num(v, d, **k):
+    return W.FloatText(value=v, description=d, style=S, layout=_lay(), **k)
+
+
+def _int(v, d):
+    return W.IntText(value=v, description=d, style=S, layout=_lay())
+
+
+def _text(v, d, **k):
+    return W.Text(value=v, description=d, style=S, layout=_lay(k.pop("width", "340px")), **k)
+
+
+def _floats(text, n=None):
+    v = tuple(float(x) for x in re.split(r"[\s,;]+", text.strip().strip("[]()")) if x)
+    if n and len(v) != n:
+        raise ValueError(f"enter {n} numbers instead of '{text}'")
+    return v
+
+
+def _hkl(text):
+    return tuple(int(x) for x in _floats(text, 3))
+
+
+def _vectors(text, n):
+    return tuple(_floats(t, n) for t in text.split(";") if t.strip())
+
+
+class Subset:
+    """Every step-th pattern of a data set (quick preview)."""
+
+    def __init__(self, data, step):
+        self.d, self.i = data, np.arange(0, len(data), step)
+        self.tilts = None if data.tilts is None else data.tilts[self.i]
+        self.shape, self.scale, self.energy_eV = data.shape, data.scale, data.energy_eV
+
+    def __len__(self):
+        return len(self.i)
+
+    def __getitem__(self, k):
+        return self.d[int(self.i[k])]
+
+    def blocks(self, size=1):
+        for k in range(len(self)):
+            yield np.array([k]), self[k][None]
+
+
+class Task:
+    """One computation at a time in a thread, with progress bar and stop button."""
+
+    def __init__(self):
+        self.bar = W.FloatProgress(min=0, max=1, layout=_lay("380px"))
+        self.msg, self.btn = W.HTML(), W.Button(description="stop", icon="stop", disabled=True, layout=_lay("90px"))
+        self.btn.on_click(lambda _: setattr(self, "flag", True))
+        self.flag, self.thread = False, None
+        self.box = W.HBox([self.bar, self.btn, self.msg])
+
+    def stop(self):
+        return self.flag
+
+    def progress(self, f, text=""):
+        if self.flag:
+            raise InterruptedError
+        self.bar.value = float(np.clip(f, 0, 1))
+        self.msg.value = f"<small>{html.escape(text)} ({time.time() - self.t0:.0f} s)</small>"
+
+    def run(self, fn, fail=None, block=False):
+        if self.thread is not None and self.thread.is_alive():
+            self.msg.value = "<span style='color:#b00020'>another computation is running</span>"
+            return
+        self.flag, self.t0, self.bar.value, self.btn.disabled = False, time.time(), 0, False
+
+        def target():
+            try:
+                fn()
+                self.msg.value, self.bar.value = f"<small>done ({time.time() - self.t0:.0f} s)</small>", 1
+            except InterruptedError:
+                self.msg.value = "stopped"
+            except Exception as e:  # noqa: BLE001
+                t = html.escape(str(e) or type(e).__name__)
+                self.msg.value = f"<span style='color:#b00020'>{t}</span>"
+                if fail:
+                    fail(e)
+                if not isinstance(e, (ValueError, NomadError, OSError)) and type(e).__name__ not in (
+                        "SubmitError", "UnknownHost", "TransferError"):
+                    traceback.print_exc()
+            finally:
+                self.btn.disabled = True
+        if block:
+            target()
+        else:
+            self.thread = threading.Thread(target=target, daemon=True)
+            self.thread.start()
+
+
+class App:
+    def __init__(self, data_dir=None, work_dir=None, server_mode=False, secure=True, allowed_hosts=None,
+                 trusted_hosts=None):
+        self.data_dir = os.path.abspath(data_dir or os.getcwd())
+        self.work_dir = os.path.abspath(work_dir or "fitlarbed_results")
+        os.makedirs(self.work_dir, exist_ok=True)
+        self.server_mode, self.secure = server_mode, secure
+        self.allowed_hosts = allowed_hosts or []
+        self.trusted = dict(trusted_hosts or {})
+        self.task = Task()
+        self.data = self.state = self.inten = self.fit = self.cfg = self.staged = self.cluster = None
+        self.sources = []                              # [(upload id or "", path)] of the open data set
+        self.crystal_file = None
+        self.logbox = W.Textarea(layout=W.Layout(width="98%", height="120px"), disabled=True)
+        tabs = [("1 Data", self._tab_data()), ("2 Intensities", self._tab_extract()), ("3 Model and fit",
+                self._tab_fit()), ("4 GPU cluster", self._tab_hpc()), ("5 Results", self._tab_results())]
+        self.tabs = W.Tab(children=[t for _, t in tabs])
+        for i, (n, _) in enumerate(tabs):
+            self.tabs.set_title(i, n)
+        self.ui = W.VBox([W.HTML(f"<h3 style='margin:4px 0'>fitLARBED {__version__}</h3><small>Structure factors from "
+                                 "rocking-beam electron diffraction</small>"), self.tabs, self.task.box, self.logbox])
+
+    # ------------------------------------------------------------------ helpers
+    def log(self, text):
+        self.logbox.value = (time.strftime("%H:%M:%S ") + str(text) + "\n" + self.logbox.value)[:20000]
+
+    @staticmethod
+    def _say(w, text, ok=True):
+        w.value = f"<span style='color:{'#1b5e20' if ok else '#b00020'}'>{html.escape(str(text))}</span>"
+
+    @staticmethod
+    def _show(img, fig):
+        b = io.BytesIO()
+        fig.savefig(b, format="png", dpi=100)
+        img.value = b.getvalue()
+        img.layout.display = ""
+
+    @staticmethod
+    def _image(width="98%"):
+        return W.Image(format="png", layout=W.Layout(width=width, display="none"))
+
+    def _button(self, text, fn, status, icon="", style="", thread=True, width="230px"):
+        b = W.Button(description=text, icon=icon, button_style=style, layout=_lay(width))
+
+        def click(_):
+            err = lambda e: self._say(status, e, False)
+            if thread:
+                self.task.run(fn, err)
+            else:
+                try:
+                    fn()
+                except Exception as e:  # noqa: BLE001
+                    err(e)
+        b.on_click(click)
+        return b
+
+    # ================================================================== 1 data
+    def _tab_data(self):
+        self.w_url = _text("https://nomad-lab.eu/prod/v1/api/v1", "NOMAD API", width="560px")
+        self.w_token = W.Password(description="app token", style=S, layout=_lay("560px"),
+                                  placeholder="not needed inside NOMAD or for public projects")
+        self.w_upload = _text("", "project (upload ID)", width="560px")
+        self.w_mine = W.Dropdown(options=[("(list your projects)", "")], description="your projects", style=S,
+                                 layout=_lay("560px"))
+        self.w_mine.observe(lambda c: c["new"] and setattr(self.w_upload, "value", c["new"]), "value")
+        self.w_folder = _text("", "folder", width="560px")
+        self.w_files = W.SelectMultiple(options=[], rows=9, layout=_lay("720px"))
+        self.w_files.observe(self._enter_folder, "value")
+        self.s_data = W.HTML()
+        b = [self._button("list projects", self._projects, self.s_data, "list"),
+             self._button("show folder", self._browse, self.s_data, "folder-open"),
+             self._button("open selected files", self._open_nomad, self.s_data, "cloud", "primary")]
+        box = [W.HTML("Select the <b>.nxs</b> file(s) of one scan; files that belong together are merged by their frame "
+                      "numbers. The patterns are read from NOMAD on demand."),
+               self.w_url, self.w_token, W.HBox([self.w_mine, b[0]]), self.w_upload, W.HBox([self.w_folder, b[1]]),
+               self.w_files, b[2]]
+        if not self.server_mode:
+            self.w_local = _text(self.data_dir, "files (wildcards)", width="560px")
+            box.append(W.HBox([self.w_local, self._button("open local files", self._open_local, self.s_data)]))
+        self.w_crystal = W.Dropdown(options=list(cr.PRESETS) + ["CIF file"], value="MgO", description="crystal",
+                                    style=S, layout=_lay())
+        self.w_cif = W.FileUpload(accept=".cif", multiple=False, description="CIF")
+        self.w_zone, self.w_g1, self.w_g2 = _text("0 0 1", "zone axis [uvw]"), _text("2 0 0", "basis reflection 1"), \
+            _text("0 2 0", "basis reflection 2")
+        self.w_u = _num(1.0, "⟨u²⟩ × factor")
+        self.w_crystal.observe(self._preset, "value")
+        self.i_data = self._image("60%")
+        return W.VBox(box + [self.s_data, self.i_data, W.HTML("<b>Specimen</b>"),
+                             W.HBox([W.VBox([self.w_crystal, self.w_cif, self.w_u]),
+                                     W.VBox([self.w_zone, self.w_g1, self.w_g2])])])
+
+    def _preset(self, c):
+        if c["new"] == "MgO":
+            self.w_zone.value, self.w_g1.value, self.w_g2.value = "0 0 1", "2 0 0", "0 2 0"
+        elif c["new"] == "beta-Ga2O3":
+            self.w_zone.value, self.w_g1.value, self.w_g2.value = "0 1 0", "2 0 0", "0 0 1"
+
+    def frame(self):
+        if self.w_crystal.value == "CIF file":
+            v = self.w_cif.value
+            if not v:
+                raise ValueError("upload a CIF file")
+            f = v[0] if isinstance(v, (list, tuple)) else next(iter(v.values()))
+            p = os.path.join(self.work_dir, "crystal.cif")
+            with open(p, "wb") as h:
+                h.write(bytes(f["content"]))
+            c = cr.Crystal.from_file(p)
+        else:
+            c = cr.PRESETS[self.w_crystal.value]()
+        return cr.Frame(c.scaled(self.w_u.value), _floats(self.w_zone.value, 3), _hkl(self.w_g1.value))
+
+    def client(self):
+        return NomadClient(self.w_url.value, self.w_token.value)
+
+    def _projects(self):
+        u = self.client().uploads()
+        self.w_mine.options = [(f"{len(u)} projects", "")] + [(f"{n or i}", i) for i, n, _ in u]
+        self._say(self.s_data, f"{len(u)} projects")
+
+    def _browse(self):
+        base = self.w_folder.value.strip("/")
+        items = self.client().listdir(self.w_upload.value.strip(), base)
+        items.sort(key=lambda t: (t[1], t[0].lower()))
+        j = lambda n: f"{base}/{n}" if base else n
+        o = [("⬑ ..", ("dir", "/".join(base.split("/")[:-1])))] if base else []
+        self.w_files.options = o + [(f"{n}   ({(s or 0) / 1e6:.0f} MB)" if f else f"📁 {n}", ("file" if f else "dir", j(n)))
+                                    for n, f, s in items]
+        self._say(self.s_data, f"{len(items)} entries in /{base}")
+
+    def _enter_folder(self, c):
+        if len(c["new"]) == 1 and c["new"][0][0] == "dir":
+            self.w_folder.value = c["new"][0][1]
+            self.task.run(self._browse, lambda e: self._say(self.s_data, e, False))
+
+    def _open_nomad(self):
+        files = [p for k, p in self.w_files.value if k == "file"]
+        if not files:
+            raise ValueError("select one or more .nxs files")
+        cl, up = self.client(), self.w_upload.value.strip()
+        src = []
+        for i, p in enumerate(files):
+            self.task.progress(i / len(files), "opening " + p.split("/")[-1])
+            src.append(RemoteFile(cl, up, p, block_size=2 << 20, max_blocks=48))
+        self._set(LarbedData(src, [p.split("/")[-1] for p in files]), [(up, p) for p in files])
+
+    def _open_local(self):
+        import glob
+        f = sorted(glob.glob(os.path.expanduser(self.w_local.value)))
+        f = [p for p in f if os.path.isfile(p)]
+        if not f:
+            raise ValueError("no file matches")
+        self._set(LarbedData(f), [("", p) for p in f])
+
+    def _set(self, data, sources):
+        if data.tilts is None:
+            raise ValueError("the files contain no beam tilts (tag group QED/Frames)")
+        self.data, self.sources, self.state, self.inten, self.fit = data, sources, None, None, None
+        self._say(self.s_data, data.summary())
+        self.log(data.summary())
+        from matplotlib.figure import Figure
+        f = Figure(figsize=(10, 4.4), layout="constrained")
+        a = f.subplots(1, 2)
+        m = data[len(data) // 2]
+        a[0].imshow(np.log(np.clip(m, 0, None) + 5), cmap="magma")
+        a[0].set_title(f"pattern {len(data) // 2} (log)")
+        a[1].scatter(*data.tilts.T, s=4, color=BLUE)
+        a[1].set(title="beam tilts (mrad)", aspect="equal")
+        self._show(self.i_data, f)
+
+    # ================================================================== 2 intensities
+    def _tab_extract(self):
+        self.w_gmax = _num(3.6, "largest |g| (1/Å)")
+        self.w_beam = _text("", "direct beam (row col)", placeholder="automatic")
+        self.w_basis = _text("", "basis in pixels", placeholder="automatic; r c; r c")
+        self.w_enc = _num(0.96, "spot in aperture")
+        self.w_rin = _num(0.0, "aperture (px, 0 auto)")
+        self.w_ring = _num(8.0, "background ring (px)")
+        self.w_facets = _text("1 0 0; 0 1 0", "face normals (hkl)",
+                              tooltip="small crystals: the shape transform has streaks along these directions")
+        self.w_tails = _text("", "one-sided streaks", placeholder="dr dc; ... (shutter smear)")
+        self.w_prof = W.Checkbox(value=True, description="correct spot tails with the mean spot shape", indent=False)
+        self.w_dist = W.Checkbox(value=True, description="correct lens distortion", indent=False)
+        self.w_lag = _text("auto", "image lag (frames)")
+        self.w_step = _int(10, "preview: every n-th")
+        self.s_ext = W.HTML()
+        self.i_prep, self.i_maps = self._image(), self._image()
+        self.w_shape = W.HTML()
+        b = W.HBox([self._button("preview", self._preview, self.s_ext, "search"),
+                    self._button("extract all patterns", self._extract, self.s_ext, "cogs", "primary"),
+                    self._button("store in NOMAD", self._store, self.s_ext, "cloud-upload")])
+        up = W.FileUpload(accept=".npz", multiple=False, description="load intensities", layout=_lay("230px"))
+        up.observe(lambda c: self._load_int(c["new"]), "value")
+        return W.VBox([
+            W.HTML("Every reflection is summed inside an aperture; the diffuse background is a plane fitted to a ring "
+                   "around it. For <b>small crystals</b> the shape transform belongs to the Bragg intensity, and its "
+                   "streaks along the face normals are kept out of the ring."),
+            W.HBox([W.VBox([self.w_gmax, self.w_enc, self.w_rin, self.w_ring, self.w_facets, self.w_tails]),
+                    W.VBox([self.w_beam, self.w_basis, self.w_lag, self.w_step, self.w_prof, self.w_dist])]),
+            b, up, self.s_ext, self.i_prep, self.w_shape, self.i_maps])
+
+    def settings(self):
+        lag = self.w_lag.value.strip()
+        return pl.ExtractSettings(
+            g1=_hkl(self.w_g1.value), g2=_hkl(self.w_g2.value), gmax=self.w_gmax.value,
+            beam=_floats(self.w_beam.value, 2) if self.w_beam.value.strip() else (),
+            basis=_vectors(self.w_basis.value, 2), r_in=self.w_rin.value, enclosed=self.w_enc.value,
+            ring_width=self.w_ring.value, use_profile=self.w_prof.value,
+            facets=tuple(_hkl(t) for t in self.w_facets.value.split(";") if t.strip()),
+            tails=_vectors(self.w_tails.value, 2), distortion=self.w_dist.value,
+            lag="auto" if lag in ("", "auto") else float(lag))
+
+    def _need(self, v, text):
+        if v is None:
+            raise ValueError(text)
+        return v
+
+    def _preview(self):
+        d = Subset(self._need(self.data, "open a data set first (tab 1)"), max(1, self.w_step.value))
+        st = pl.prepare(d, self.frame(), self.settings(), self.task.progress)
+        self._show_state(st, "Preview")
+
+    def _show_state(self, st, title):
+        from matplotlib.figure import Figure
+        f = Figure(figsize=(14, 5.2), layout="constrained")
+        a = f.subplots(1, 3, width_ratios=[1.3, 1, 1])
+        c = st.centres.mean(0)
+        a[0].imshow(np.log(np.clip(st.mx, 0, None) + 10), cmap="magma")
+        p = c + st.offsets
+        a[0].plot(p[:, 1], p[:, 0], "o", mfc="none", mec="#7fd3ff", ms=8, mew=.8)
+        o = st.options
+        a[0].set_title("maximum of all patterns, indexed positions")
+        if st.profile is not None:
+            h = st.profile.shape[0] // 2
+            a[1].imshow(np.log10(np.clip(st.profile / st.profile.max(), 1e-4, None)), cmap="viridis",
+                        extent=(-h, h, h, -h))
+            t = np.linspace(0, 2 * np.pi, 100)
+            for r in (o.r_in, o.r_in + o.r_gap, o.r_out):
+                a[1].plot(r * np.cos(t), r * np.sin(t), color="w", lw=1)
+            a[1].set(title="mean spot (log), aperture and ring", xlim=(-h, h), ylim=(h, -h))
+            a[2].plot(st.radius, st.enclosed, color=BLUE, lw=2)
+            a[2].axvline(o.r_in, color=GREY, lw=1)
+            a[2].set(xlabel="radius (px)", title="share of the spot inside the radius")
+        self._show(self.i_prep, f)
+        self._say(self.s_ext, f"{title}: " + "; ".join(st.notes))
+        for n in st.notes:
+            self.log(n)
+
+    def _extract(self):
+        d = self._need(self.data, "open a data set first (tab 1)")
+        fr, s = self.frame(), self.settings()
+        self.inten, self.state = pl.run(d, fr, s, self.task.progress, self.task.stop)
+        self._show_state(self.state, "Extracted")
+        self.inten.save(os.path.join(self.work_dir, "intensities.npz"))
+        self._maps()
+
+    def _load_int(self, v):
+        if not v:
+            return
+        f = v[0] if isinstance(v, (list, tuple)) else next(iter(v.values()))
+        try:
+            self.inten = ex.Intensities.load(io.BytesIO(bytes(f["content"])))
+            self._say(self.s_ext, f"{self.inten.I.shape[0]} patterns, {self.inten.I.shape[1]} reflections loaded")
+            self._maps()
+        except Exception as e:  # noqa: BLE001
+            self._say(self.s_ext, e, False)
+
+    def _maps(self, model=None, img=None):
+        """LARBED patterns (intensity against tilt) of the strongest reflections; with a model below them."""
+        from matplotlib.figure import Figure
+        q, fr = self.inten, self.frame()
+        I = np.where(q.valid, q.I, np.nan)
+        I[:, ~q.hkl.any(1)] = np.nan
+        with np.errstate(all="ignore"):
+            top = np.nan_to_num(np.nanquantile(np.where(np.isnan(I).mean(0) > .5, np.nan, I), .995, axis=0))
+        js = np.argsort(-top)[:16 if model is None else 7]
+        js = js[np.argsort(np.linalg.norm(fr.g(q.hkl[js]), axis=1))]
+        n = 8 if model is None else len(js)
+        f = Figure(figsize=(14, 4.2), layout="constrained")
+        ax = np.atleast_2d(f.subplots(2, n, sharex=True, sharey=True))
+        size = max(1.5, 5 * tilt_step(q.tilts) / np.ptp(q.tilts[:, 0]) * 40)
+        kw = dict(s=size, cmap="viridis")
+        for k, j in enumerate(js):
+            v = q.valid[:, j]
+            a = ax[k // n, k % n] if model is None else ax[0, k]
+            a.scatter(*q.tilts[v].T, c=np.sqrt(np.clip(q.I[v, j], 0, top[j])), vmin=0, vmax=np.sqrt(top[j]), **kw)
+            a.set_title(" ".join(map(str, q.hkl[j])), fontsize=9)
+            if model is not None:
+                ax[1, k].scatter(*q.tilts[v].T, c=np.sqrt(np.clip(model[v, j], 0, top[j])), vmin=0,
+                                 vmax=np.sqrt(top[j]), **kw)
+        for a in ax.ravel():
+            a.set_aspect("equal")
+            a.tick_params(labelsize=7)
+        ax[0, 0].set_ylabel("measured" if model is not None else "tilt y (mrad)")
+        ax[1, 0].set_ylabel("fit" if model is not None else "tilt y (mrad)")
+        self._show(img or self.i_maps, f)
+
+    def _store(self):
+        q = self._need(self.inten, "extract the intensities first")
+        p = os.path.join(self.work_dir, "intensities.npz")
+        q.save(p)
+        r = self.client().upload([p], self._target(), "fitlarbed/" + time.strftime("%Y%m%d_%H%M%S"))
+        self._say(self.s_ext, f"stored in {r['folder']} of project {r['upload_id']}")
+
+    def _target(self):
+        t = self.w_upload.value.strip()
+        if not t:
+            raise ValueError("enter the NOMAD project in tab 1")
+        return t
+
+    # ================================================================== 3 model and fit
+    def _tab_fit(self):
+        dd = lambda o, v, d: W.Dropdown(options=o, value=v, description=d, style=S, layout=_lay())
+        self.m_gmax = _num(2.4, "beams up to |g| (1/Å)")
+        self.m_cs, self.m_cw = _num(10.0, "strong: |s|/λ|U| ≤"), _num(80.0, "weak: |s|/λ|U| ≤")
+        self.m_method = dd([("symmetric", "symmetric"), ("Wang & De Graef, eq. 20", "wang"), ("Bethe, eq. 7", "bethe")],
+                           "symmetric", "weak-beam potentials")
+        self.m_abs = dd([("none", "none"), ("proportional", "proportional"), ("free", "free")], "proportional",
+                        "absorption")
+        self.m_centro = W.Checkbox(value=True, description="inversion centre at the origin (real U)", indent=False)
+        self.m_t = _num(300.0, "thickness (Å)")
+        self.m_nodes = _text("", "thickness histogram (Å)", placeholder="e.g. 60 120 200 300 430 600")
+        self.m_start = dd([("random phases", "kinematic"), ("zero phases", "patterson"),
+                           ("known structure", "structure"), ("fully random", "random")], "kinematic", "start")
+        self.m_epochs, self.m_lr = _int(100, "epochs"), _num(0.02, "step (relative to |U|)")
+        self.m_scale = dd([("one per pattern", "pattern"), ("one for all", "global")], "pattern", "intensity scale")
+        self.m_rel, self.m_floor = _num(0.1, "relative error"), _num(0.002, "error floor (of maximum)")
+        self.m_ft = _num(0.3, "tilt error/frame (mrad)")
+        self.m_gdata = _num(0.0, "compare only |g| ≤ (0 all)")
+        self.s_fit, self.i_fit, self.i_cmp = W.HTML(), self._image(), self._image()
+        b = W.HBox([self._button("count beams", self._count, self.s_fit, "calculator"),
+                    self._button("scan thickness", self._scan, self.s_fit, "line-chart"),
+                    self._button("fit here", self._run_fit, self.s_fit, "play", "primary"),
+                    self._button("continue", lambda: self._run_fit(True), self.s_fit, "forward")])
+        return W.VBox([
+            W.HTML("Strong beams are coupled exactly, weak beams through Bethe potentials (Wang &amp; De Graef 2016), so "
+                   "that reflections of high order take part at little cost. Use this tab for tests; long fits with "
+                   "many starts belong on the cluster (tab 4)."),
+            W.HBox([W.VBox([self.m_gmax, self.m_cs, self.m_cw, self.m_method, self.m_abs, self.m_centro]),
+                    W.VBox([self.m_start, self.m_t, self.m_nodes, self.m_scale, self.m_ft, self.m_gdata]),
+                    W.VBox([self.m_epochs, self.m_lr, self.m_rel, self.m_floor])]),
+            b, self.s_fit, self.i_fit, self.i_cmp])
+
+    def options(self):
+        from .fit import FitOptions
+        from .model import ModelOptions
+        e = self.inten.meta.get("energy_eV", 2e5) if self.inten is not None else \
+            (self.data.energy_eV if self.data is not None else 2e5)
+        mo = ModelOptions(energy_eV=e, gmax=self.m_gmax.value, selection="coupling", c_strong=self.m_cs.value,
+                          c_weak=self.m_cw.value, method=self.m_method.value, absorption=self.m_abs.value,
+                          centro=self.m_centro.value, thickness_nodes=_floats(self.m_nodes.value))
+        fo = FitOptions(epochs=self.m_epochs.value, lr=self.m_lr.value, scale=self.m_scale.value,
+                        rel_error=self.m_rel.value, floor=self.m_floor.value, g_data=self.m_gdata.value,
+                        start=self.m_start.value, frame_tilt=self.m_ft.value, refine_tilt_map=True)
+        return mo, fo
+
+    def _fit_object(self):
+        from .fit import Fit
+        return Fit(self.frame(), self._need(self.inten, "extract or load the intensities first (tab 2)"),
+                   *self.options(), self.m_t.value)
+
+    def _count(self):
+        f = self._fit_object()
+        m = f.model
+        n = [(a >= 0).sum(1) for a in (m.strong, m.weak)]
+        self._say(self.s_fit, f"{n[0].mean():.0f} strong (at most {n[0].max()}) and {n[1].mean():.0f} weak beams per "
+                              f"pattern; {len(m.uhkl)} structure factors, {f.n_obs} intensities; device {m.dev}")
+
+    def _scan(self):
+        from .fit import thickness_scan
+        q = self._need(self.inten, "extract or load the intensities first (tab 2)")
+        mo, fo = self.options()
+        mo.thickness_nodes = ()
+        t = np.geomspace(40, 2000, 45)
+        v, R = thickness_scan(self.frame(), q, mo, fo, t, progress=self.task.progress)
+        from matplotlib.figure import Figure
+        f = Figure(figsize=(8, 3), layout="constrained")
+        a = f.subplots()
+        a.semilogx(v / 10, 100 * R, color=BLUE, lw=2)
+        a.set(xlabel="thickness (nm)", ylabel="R (%)", title="Known structure against thickness")
+        self._show(self.i_fit, f)
+        self.m_t.value = float(round(v[R.argmin()], 1))
+        self._say(self.s_fit, f"best single thickness {v[R.argmin()] / 10:.1f} nm (R = {100 * R.min():.0f} %)")
+
+    def _run_fit(self, cont=False):
+        if not cont or self.fit is None:
+            self.fit = self._fit_object()
+        f = self.fit
+        if cont:
+            f.o.epochs = f.epoch + self.m_epochs.value
+        f.run(progress=lambda q, t: self.task.progress(q, t), stop=self.task.stop, every=2)
+        p = os.path.join(self.work_dir, "fit.npz")
+        f.save(p)
+        z = np.load(p, allow_pickle=False)
+        r = dict(name="fit", z=z, meta=json.loads(str(z["meta"])))
+        self._show(self.i_fit, jb.figure([r], self.frame()))
+        self._say(self.s_fit, f"epoch {f.epoch}: misfit {f.history[-1][0]:.3f}, R {100 * f.history[-1][1]:.1f} %, mean "
+                              f"thickness {f.history[-1][2] / 10:.1f} nm; correlation with the structure model "
+                              f"{r['meta']['cc']:.3f}")
+        Im = f.model.simulate()
+        w, Io = f.w.cpu().numpy(), f.I_np
+        s = (w * Io * Im).sum(1) / np.maximum((w * Im * Im).sum(1), 1e-20) if f.o.scale == "pattern" else \
+            np.full(len(Im), f.s or 1.0)
+        look = {tuple(h): j for j, h in enumerate(f.model.hkl)}
+        M = np.zeros(self.inten.I.shape)
+        for j, h in enumerate(self.inten.hkl):
+            if tuple(h) in look:
+                M[:, j] = Im[:, look[tuple(h)]] * s * f.norm
+        self._maps(M, self.i_cmp)
+
+    # ================================================================== 4 cluster
+    def _tab_hpc(self):
+        d = jb.SLURM_DEFAULTS
+        self.h_name = _text("larbed_" + time.strftime("%Y%m%d"), "job name")
+        self.h_src = W.Dropdown(options=[("raw data, pulled from NOMAD by the cluster", "raw"),
+                                         ("intensities extracted here (tab 2)", "npz")], value="raw",
+                                description="input", style=S, layout=_lay("460px"))
+        self.h_epochs = _int(1500, "epochs")
+        self.h_seeds = _int(8, "random-phase starts")
+        self.h_patt = W.Checkbox(value=True, description="plus one start with zero phases", indent=False)
+        self.h_struct = W.Checkbox(value=True, description="plus one start from the known structure", indent=False)
+        self.h_part, self.h_gres = _text(d["partition"], "GPU partition"), _text(d["gres"], "GPUs (gres)")
+        self.h_acc = _text("", "account")
+        self.h_time, self.h_par = _text(d["time_fit"], "time per fit"), _int(d["max_parallel"], "fits at the same time")
+        self.h_mod = _text("", "modules", placeholder="e.g. python/3.11 cuda/12.4")
+        self.h_venv, self.h_mail = _text(d["venv"], "Python environment"), _text("", "e-mail")
+        self.s_stage, self.h_cmd = W.HTML(), W.Textarea(layout=W.Layout(width="98%", height="70px", display="none"))
+        stage = self._button("1. store the job in NOMAD", self._stage, self.s_stage, "cloud-upload", "primary", width="260px")
+        self.h_host = _text(os.environ.get("FITLARBED_SSH_HOST", ""), "login node of the cluster",
+                            placeholder="hpc.example.org")
+        self.h_user = _text("", "user name")
+        self.h_pass = W.Password(description="password", style=S, layout=_lay())
+        self.h_code = W.Password(description="one-time code", style=S, layout=_lay(), placeholder="only if asked for")
+        self.s_ssh = W.HTML()
+        self.h_trust = W.Checkbox(value=False, description="the fingerprint is correct", indent=False,
+                                  layout=W.Layout(display="none"))
+        self.h_out = W.Textarea(layout=W.Layout(width="98%", height="170px"), disabled=True)
+        row = W.HBox([self._button("2. log in and submit", self._submit, self.s_ssh, "paper-plane", "primary"),
+                      self._button("queue and log", self._status, self.s_ssh, "refresh", width="150px"),
+                      self._button("cancel the job", self._cancel, self.s_ssh, "ban", width="150px"),
+                      self._button("log out", self._logout, self.s_ssh, "sign-out", thread=False, width="110px")])
+        return W.VBox([
+            W.HTML("The job (settings and code) is stored in the NOMAD project of tab 1. The cluster pulls it and the raw "
+                   "data through the NOMAD API, extracts the intensities, runs one fit per GPU and writes the results "
+                   "back to <code>hpc_jobs/&lt;job&gt;/results</code>."),
+            W.HBox([W.VBox([self.h_name, self.h_src, self.h_epochs, self.h_seeds, self.h_patt, self.h_struct]),
+                    W.VBox([self.h_part, self.h_gres, self.h_acc, self.h_time, self.h_par]),
+                    W.VBox([self.h_mod, self.h_venv, self.h_mail])]), stage, self.s_stage,
+            W.HTML("<hr><b>Submit directly</b><br>The password is used for this login only; it is not stored. The server "
+                   "that runs this dashboard must be able to reach the login node."),
+            W.HBox([W.VBox([self.h_host, self.h_user]), W.VBox([self.h_pass, self.h_code])]), self.h_trust, row,
+            self.s_ssh, self.h_out,
+            W.HTML("<b>Or submit from your computer</b> (ssh key, VPN): run this command in a terminal. It contains an "
+                   "access token, so do not pass it on."), self.h_cmd])
+
+    def job_config(self):
+        raw = self.h_src.value == "raw"
+        mo, fo = self.options()
+        fo.epochs = self.h_epochs.value
+        runs = [dict(start="kinematic", seed=k) for k in range(max(0, self.h_seeds.value))]
+        if self.h_patt.value:
+            runs.append(dict(start="patterson", seed=0))
+        if self.h_struct.value:
+            runs.append(dict(start="structure", seed=0))
+        if not runs:
+            raise ValueError("at least one start is needed")
+        if raw and (not self.sources or any(not u for u, _ in self.sources)):
+            raise ValueError("open the data from NOMAD (tab 1), or send the intensities extracted here")
+        if not raw:
+            self._need(self.inten, "extract the intensities first (tab 2)")
+        name = self.h_name.value.strip()
+        fr = self.frame()
+        sl = dict(partition=self.h_part.value.strip(), gres=self.h_gres.value.strip(), account=self.h_acc.value.strip(),
+                  time_fit=self.h_time.value.strip(), max_parallel=self.h_par.value, modules=self.h_mod.value.strip(),
+                  venv=self.h_venv.value.strip(), email=self.h_mail.value.strip())
+        s = self.settings()
+        if raw and self.state is not None:                    # what was found here is used on the cluster, too
+            s.beam = tuple(self.state.centres.mean(0))
+            s.basis = tuple(map(tuple, self.state.basis))
+        return jb.make_config(name, fr.crystal, fr.zone, fr.gx, self.m_t.value, mo, fo, runs,
+                              data=dict(files=[dict(upload_id=u, path=p) for u, p in self.sources]) if raw else None,
+                              extraction=s if raw else None, intensities=None if raw else "intensities.npz", slurm=sl,
+                              nomad=dict(api=self.client().url, upload_id=self._target(), folder="hpc_jobs/" + name))
+
+    def _stage(self):
+        c = self.job_config()
+        d = os.path.join(self.work_dir, "jobs", c["name"])
+        jb.export(d, c, self.inten if c["intensities"] else None)
+        cl = self.client()
+        if not cl.token:
+            raise ValueError("a NOMAD login or app token is needed to store the job (tab 1)")
+        self.staged = jb.stage(d, c, cl.url, cl.token, host=self.h_host.value.strip() or "hpc",
+                               progress=lambda a, b: self.task.progress(a / b, "storing the job in NOMAD"), log=self.log)
+        self.cfg = c
+        self.h_cmd.value, self.h_cmd.layout.display = self.staged["command"], ""
+        self.r_job.value = c["name"]
+        self._say(self.s_stage, f"stored in hpc_jobs/{c['name']} ({self.staged['files']} files); access of the cluster to "
+                                f"NOMAD is valid for {self.staged['token_days']:.0f} days")
+
+    def _login(self):
+        from .submit import Cluster, SubmitError, UnknownHost
+        if self.cluster is not None and self.cluster.connected:
+            return self.cluster
+        if not self.secure:
+            raise SubmitError("this page was not loaded through https: a password entered here could be read on the way. "
+                              "Use the start command below.")
+        c = Cluster(self.h_host.value, self.h_user.value.strip(), self.trusted)
+        if self.allowed_hosts and c.host not in self.allowed_hosts:
+            raise SubmitError("this dashboard may only connect to: " + ", ".join(self.allowed_hosts))
+        pending = getattr(self, "_pending", None)
+        if self.h_trust.value and pending and pending[0] == c.label:
+            self.trusted[c.label] = pending[1]
+        if not self.h_pass.value:
+            raise SubmitError("enter your password for the cluster")
+        self.task.progress(0.05, f"connecting to {c.label}")
+        try:
+            c.connect(self.h_pass.value, self.h_code.value)
+        except UnknownHost as e:
+            self._pending = (e.host, e.fingerprint)
+            self.h_trust.value, self.h_trust.layout.display = False, ""
+            raise SubmitError(f"{e}. Compare the fingerprint with the one published by your computing centre, tick the box "
+                              "below and press the button again. Your password has not been sent.") from None
+        finally:
+            self.h_code.value = ""
+        self.h_pass.value = ""
+        self.h_trust.layout.display = "none"
+        self.cluster = c
+        self.log(f"logged in to {c.label} as {c.user}")
+        return c
+
+    def _submit(self):
+        if self.staged is None or self.cfg["name"] != self.h_name.value.strip():
+            raise ValueError("store the job in NOMAD first (button 1)")
+        c = self._login()
+        lines = []
+
+        def line(t):
+            lines.append(t)
+            self.h_out.value = "\n".join(lines[-200:])
+            self.task.progress(min(.95, .1 + len(lines) / 60), t[:80])
+        c.start(self.staged["script"], self.cfg["name"], line, self.task.stop)
+        self._say(self.s_ssh, f"submitted on {c.host}; the results appear in tab 5")
+
+    def _status(self):
+        self.h_out.value = self._login().status(self.h_name.value.strip())
+        self._say(self.s_ssh, "updated " + time.strftime("%H:%M:%S"))
+
+    def _cancel(self):
+        self._say(self.s_ssh, self._login().cancel(self.h_name.value.strip()) or "no jobs to cancel")
+
+    def _logout(self):
+        if self.cluster is not None:
+            self.cluster.close()
+        self.cluster, self.h_pass.value = None, ""
+        self._say(self.s_ssh, "logged out")
+
+    # ================================================================== 5 results
+    def _tab_results(self):
+        self.r_job = W.Combobox(description="job", style=S, layout=_lay("420px"), ensure_option=False)
+        self.s_res, self.i_res, self.r_table = W.HTML(), self._image(), W.HTML()
+        self.r_save = W.HTML()
+        return W.VBox([W.HTML("Results of cluster jobs in the NOMAD project of tab 1. The fit with the lowest misfit is "
+                              "shown; no reference structure is needed for this choice."),
+                       W.HBox([self.r_job, self._button("find jobs", self._jobs, self.s_res, "list", width="130px"),
+                               self._button("show / refresh", self._results, self.s_res, "refresh", "primary",
+                                            width="160px")]), self.s_res, self.i_res, self.r_table])
+
+    def _jobs(self):
+        j = [n for n, f, _ in self.client().listdir(self._target(), "hpc_jobs") if not f]
+        self.r_job.options = j
+        if j and not self.r_job.value:
+            self.r_job.value = j[-1]
+        self._say(self.s_res, f"{len(j)} job(s)")
+
+    def _results(self):
+        cl, up, name = self.client(), self._target(), self.r_job.value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_\-]+", name):
+            raise ValueError("choose a job")
+        base = f"hpc_jobs/{name}/results"
+        rows, final = [], False
+        try:
+            top = {n for n, f, _ in cl.listdir(up, base)}
+        except NomadError:
+            top = set()
+        if "summary.json" in top:
+            p = cl.download(up, base + "/summary.json", self.work_dir)
+            with open(p) as h:
+                s = json.load(h)
+            rows, final = [dict(r, name=r["run"]) for r in s["runs"]], True
+            with open(cl.download(up, base + "/report.png", self.work_dir), "rb") as h:
+                self.i_res.value = h.read()
+            self.i_res.layout.display = ""
+        elif "runs" in top:
+            for n, f, _ in cl.listdir(up, base + "/runs"):
+                if not f:
+                    try:
+                        with open(cl.download(up, f"{base}/runs/{n}/status.json", self.work_dir)) as h:
+                            rows.append(dict(json.load(h), name=n))
+                    except NomadError:
+                        pass
+        if not rows:
+            self._say(self.s_res, "intensities extracted, fits not reported yet" if "intensities.npz" in top else
+                      "no results yet")
+            return
+        rows.sort(key=lambda r: r["chi2"])
+        cells = "".join("<tr>" + "".join(f"<td style='padding:2px 12px'>{html.escape(str(x))}</td>" for x in (
+            r["name"], f"{r['epoch'] if 'epoch' in r else r['epochs']}", f"{r['chi2']:.3f}", f"{100 * r['R']:.1f} %",
+            f"{r['thickness'] / 10:.1f} nm", f"{r.get('cc_model', r.get('cc', 0)):.3f}")) + "</tr>" for r in rows)
+        self.r_table.value = ("<table><tr><th>start</th><th>epochs</th><th>misfit</th><th>R</th><th>thickness</th>"
+                              f"<th>correlation with model</th></tr>{cells}</table>")
+        self._say(self.s_res, f"{len(rows)} fits, " + (f"report complete; structure factors: {base}/structure_factors.csv"
+                                                      if final else "still running"))

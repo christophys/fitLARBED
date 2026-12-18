@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Christoph T. Koch
+"""Dynamical diffraction model of LARBED data with strong and weak beams, differentiable, for CPU and GPU (torch).
+
+Strong beams s are coupled exactly, d psi / dz = i pi / K_n A psi, A_gh = U_(g-h), A_gg = K^2 - |K + g|^2 = 2 K s_g.
+Weak beams w are eliminated to first order (Bethe potentials; for the scattering matrix: Wang & De Graef,
+Ultramicroscopy 160, 35 (2016)):
+
+    A'_gg' = A_gg' - sum_w U_(g-w) U_(w-g') / (A_ww - a_gg'),
+        a_gg' = 0                      method "bethe"      (their eq. 7)
+        a_gg' = A_g'g'                 method "wang"       (their eq. 20; not Hermitian)
+        a_gg' = (A_gg + A_g'g') / 2    method "symmetric"  (Hermitian mean of eq. 20, default)
+
+The amplitudes of the weak beams follow from the strong ones (their eqs. 17, 18 to first order, including the
+boundary term psi_w(0) = 0, which gives the kinematic limit):
+
+    psi_w(t) = - sum_g U_(w-g) / (A_ww - A_gg) psi_g(t) + exp(i pi t A_ww / K_n) U_w / (A_ww - A_00)
+
+so measured weak reflections enter the fit as well, and with them structure factors of higher order.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+from . import crystal as cr
+
+TAYLOR, THETA = 12, 2.5
+
+
+class _Evolve(torch.autograd.Function):
+    """psi(t_j) = exp(i c t_j A) e_0 for increasing t_j: Taylor steps applied to the vector, exact adjoint.
+
+    A (B, n, n) complex, c (B,) real, t (T,) or (T, B) real -> psi (T, B, n).  Cost O(n^2) per step instead of the
+    O(n^3) of a matrix exponential; the gradient with respect to A is one matrix product."""
+
+    @staticmethod
+    def forward(ctx, A, c, t):
+        B, n, _ = A.shape
+        t = t if t.dim() == 2 else t[:, None].expand(-1, B)
+        norm = (A.abs().sum(2).amax(1) * c)
+        psi = torch.zeros(B, n, 1, dtype=A.dtype, device=A.device)
+        psi[:, 0] = 1
+        out, W, H, prev = [], [], [], torch.zeros_like(t[0])
+        for tj in t:
+            dt = tj - prev
+            s = max(1, int(torch.ceil((norm * dt.abs()).max() / THETA)))
+            h = dt / s
+            X = (1j * c * h)[:, None, None]
+            for _ in range(s):
+                w, ws, y = psi, [psi], psi
+                for k in range(1, TAYLOR + 1):
+                    w = torch.bmm(A, w) * (X / k)
+                    y = y + w
+                    if k < TAYLOR:
+                        ws.append(w)
+                W.append(torch.cat(ws, 2))                 # w_0 ... w_(K-1)
+                psi = y
+            H.append((s, h))
+            out.append(psi[..., 0])
+            prev = tj
+        ctx.W, ctx.H, ctx.shape2 = W, H, None
+        ctx.save_for_backward(A, c, t)
+        psi = torch.stack(out)
+        ctx.psi = psi
+        return psi
+
+    @staticmethod
+    def backward(ctx, gY):
+        A, c, t = ctx.saved_tensors
+        AH = A.conj().transpose(1, 2)
+        GA = torch.zeros_like(A)
+        lam = torch.zeros(A.shape[0], A.shape[1], 1, dtype=A.dtype, device=A.device)
+        i = len(ctx.W)
+        fac = 1.0 / torch.arange(1, TAYLOR + 1, device=A.device, dtype=c.dtype)
+        for j in range(len(ctx.H) - 1, -1, -1):
+            lam = lam + gY[j][..., None]
+            s, h = ctx.H[j]
+            Xc = (-1j * c * h)[:, None, None]
+            for _ in range(s):
+                i -= 1
+                cs, q = [], lam
+                for k in range(TAYLOR, 0, -1):             # cotangents of w_k
+                    cs.append(q * fac[k - 1])
+                    q = lam + torch.bmm(AH, q) * (Xc / k)
+                GA = torch.baddbmm(GA, torch.cat(cs[::-1], 2) * Xc, ctx.W[i].conj().transpose(1, 2))
+                lam = q
+        d = torch.stack([torch.bmm(A, p[..., None])[..., 0] for p in ctx.psi])       # A psi(t_j)
+        e = (gY.conj() * 1j * d).real.sum(2)
+        gt = e * c
+        ctx.W = None
+        return GA, (e * t).sum(0), gt
+
+
+def evolve(A, c, t):
+    t = t if t.dim() == 2 else t[:, None].expand(-1, A.shape[0])
+    return _Evolve.apply(A, c, t)
+
+
+@dataclass
+class ModelOptions:
+    energy_eV: float = 200e3
+    gmax: float = 1.0                # strong and weak beams up to this |g| (1/Angstrom)
+    s_strong: float = 0.02           # |s_g| of strong beams (1/Angstrom), selection "excitation"
+    s_weak: float = 0.06             # |s_g| of weak beams; 0: no weak beams
+    selection: str = "excitation"    # or "coupling": criterion of Wang & De Graef, eq. 21, with c_strong, c_weak
+    c_strong: float = 40.0
+    c_weak: float = 120.0
+    method: str = "symmetric"        # bethe | wang | symmetric
+    absorption: str = "proportional"  # none | proportional (V' = kappa V) | free (as larbed-ann)
+    centro: bool = False             # real U_g (centre of inversion at the origin)
+    thickness_points: int = 1        # > 1: incoherent mean over a Gaussian thickness distribution
+    thickness_nodes: tuple = ()      # fixed thicknesses (Angstrom) whose shares are fitted (thickness histogram)
+    chunk: int = 128                 # patterns per batch
+
+
+class LarbedModel(torch.nn.Module):
+    """Intensities of the reflections hkl for beam tilts (mrad, in the frame), as a function of U_g, thickness etc.
+
+    hkl: all reflections that may be strong or weak (000 first).  Use :func:`crystal.reflections`."""
+
+    def __init__(self, frame, tilts, opt: ModelOptions, hkl=None, device=None, u0=None, thickness=400.0):
+        super().__init__()
+        self.frame, self.opt = frame, opt
+        self.dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.hkl = cr.reflections(frame, opt.gmax) if hkl is None else np.asarray(hkl)
+        assert (self.hkl[0] == 0).all(), "000 must be the first reflection"
+        self.K = 1 / cr.wavelength(opt.energy_eV)
+        self.tilts = np.atleast_2d(np.asarray(tilts, float))
+        self._select()
+        self._unique()
+        f = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=self.dev)
+        self.g = f(frame.g(self.hkl))
+        self.t_tilts = f(self.tilts)
+        u0 = np.zeros(len(self.uhkl), complex) if u0 is None else np.asarray(u0)
+        self.x = torch.nn.Parameter(f(np.c_[(u0 / self.env).real, (u0 / self.env).imag]))
+        self.xa = torch.nn.Parameter(torch.zeros_like(self.x), requires_grad=opt.absorption == "free")
+        self.kappa = torch.nn.Parameter(f(0.0), requires_grad=opt.absorption == "proportional")
+        self.log_t = torch.nn.Parameter(f(np.log(thickness)))
+        self.log_spread = torch.nn.Parameter(f(np.log(0.05)), requires_grad=opt.thickness_points > 1)
+        nodes = tuple(opt.thickness_nodes)
+        self.t_nodes = f(sorted(nodes)) if nodes else None
+        w0 = -0.5 * ((np.log(sorted(nodes)) - np.log(thickness)) / 0.5) ** 2 if nodes else np.zeros(1)
+        self.log_w = torch.nn.Parameter(f(w0), requires_grad=bool(nodes))
+        self.offset = torch.nn.Parameter(f([0.0, 0.0]))     # mrad
+        self.dtilt = torch.nn.Parameter(f(np.zeros((len(self.tilts), 2))), requires_grad=False)  # mrad, per frame
+        self.tmap = torch.nn.Parameter(f(np.zeros((2, 2))))  # correction of the tilt map: tau = (1 + tmap) t + offset
+        self.register_buffer("t_mid", self.t_tilts.mean(0))  # (about the centre of the scan)
+
+    # ------------------------------------------------------------------ beam selection
+    def envelope(self, hkl):
+        """Expected |U_g| of randomly placed atoms (Wilson statistics): needs the composition only."""
+        c = self.frame.crystal
+        s = np.linalg.norm(c.g(hkl), axis=1)
+        v = sum(cr.fe(e, s) ** 2 * np.exp(-4 * np.pi ** 2 * u * s ** 2) for e, u in zip(c.symbols, c.uiso))
+        return np.sqrt(v) * cr.gamma(self.opt.energy_eV) / (np.pi * c.volume)
+
+    def excitation(self):
+        """A_gg / (2 K) = s_g for all tilts, shape (patterns, reflections)."""
+        g, k = self.frame.g(self.hkl), self.K * cr.directions(self.tilts)
+        return (-(2 * k @ g.T) - (g ** 2).sum(1)) / (2 * self.K)
+
+    def _select(self):
+        o, s = self.opt, np.abs(self.excitation())
+        if o.selection == "coupling":
+            # largest coupling of every reflection to any other one, |s| / (lambda |U|) <= c
+            d = (self.hkl[:, None] - self.hkl[None]).reshape(-1, 3)
+            e = self.envelope(d).reshape(len(self.hkl), -1)
+            np.fill_diagonal(e, 0)
+            r = s * self.K / np.maximum(e.max(1), 1e-12)
+            strong, weak = r <= o.c_strong, r <= o.c_weak
+        else:
+            strong, weak = s <= o.s_strong, s <= o.s_weak
+        strong[:, 0] = True
+        weak &= ~strong
+        ls = [np.flatnonzero(a) for a in strong]
+        lw = [np.flatnonzero(a) for a in weak]
+        pad = lambda L, m: np.array([np.r_[a, np.full(m - len(a), -1)] for a in L], int).reshape(len(L), m)
+        self.strong = pad(ls, max(map(len, ls)))
+        self.weak = pad(lw, max(map(len, lw)))
+        self.order = np.argsort([len(a) for a in ls], kind="stable")
+
+    def _unique(self):
+        """Structure factors occurring in the matrices: one representative of every pair (h, -h)."""
+        m = len(self.hkl)
+        pair = np.zeros((m, m), bool)
+        for a, b in zip(self.strong, self.weak):
+            a, b = a[a >= 0], b[b >= 0]
+            pair[np.ix_(a, a)] = True
+            pair[np.ix_(b, a)] = True
+            pair[np.ix_(a, b)] = True
+        d = self.hkl[:, None] - self.hkl[None]
+        sign = np.where(d[..., 0] != 0, np.sign(d[..., 0]), np.where(d[..., 1] != 0, np.sign(d[..., 1]),
+                                                                    np.sign(d[..., 2])))
+        rep = d * np.where(sign == 0, 1, sign)[..., None]
+        used = np.unique(rep[pair], axis=0)
+        used = used[(used != 0).any(1)]
+        used = used[np.argsort(np.linalg.norm(self.frame.g(used), axis=1), kind="stable")]
+        look = {tuple(h): i + 1 for i, h in enumerate(used)}
+        self.uhkl = used
+        idx = np.array([look.get(tuple(r), 0) for r in rep.reshape(-1, 3)]).reshape(m, m)
+        self.idx = torch.as_tensor(idx, device=self.dev)                        # 0: unused or U_0
+        self.conj = torch.as_tensor(sign < 0, device=self.dev)
+        self.env = self.envelope(used)
+        self.t_env = torch.as_tensor(self.env, dtype=torch.float32, device=self.dev)
+
+    # ------------------------------------------------------------------ parameters
+    def potentials(self):
+        """(V, V') of the unique reflections: elastic and absorptive potential, both Hermitian."""
+        x = self.x * torch.tensor([1.0, 0.0 if self.opt.centro else 1.0], device=self.dev)
+        v = torch.complex(x[:, 0], x[:, 1]) * self.t_env
+        if self.opt.absorption == "proportional":
+            return v, v * self.kappa
+        if self.opt.absorption == "free":
+            return v, torch.complex(self.xa[:, 0], self.xa[:, 1]) * self.t_env
+        return v, torch.zeros_like(v)
+
+    def u(self):
+        """Fitted structure factors (elastic potential) as numpy array, in the order of self.uhkl."""
+        with torch.no_grad():
+            return self.potentials()[0].cpu().numpy()
+
+    def thicknesses(self):
+        """(thicknesses, shares of the projected area)."""
+        if self.t_nodes is not None:
+            return self.t_nodes, torch.softmax(self.log_w, 0)
+        t = torch.exp(self.log_t)
+        if self.opt.thickness_points <= 1:
+            return t[None], torch.ones(1, device=self.dev)
+        x, w = np.polynomial.hermite_e.hermegauss(self.opt.thickness_points)
+        x, w = (torch.as_tensor(a, dtype=torch.float32, device=self.dev) for a in (x, w / w.sum()))
+        return (t * (1 + torch.exp(self.log_spread) * x)).clamp_min(1.0), w
+
+    def directions(self, p):
+        t = self.t_tilts[p]
+        t = t + (t - self.t_mid) @ self.tmap.T + self.offset + self.dtilt[p]
+        k = torch.cat([torch.tan(t * 1e-3), torch.ones(len(t), 1, device=self.dev)], 1)
+        return k / k.norm(dim=1, keepdim=True)
+
+    # ------------------------------------------------------------------ forward model
+    def intensities(self, patterns):
+        """Intensities (len(patterns), len(hkl)); reflections that are neither strong nor weak are zero."""
+        o, dev = self.opt, self.dev
+        p = np.asarray(patterns)
+        S = self.strong[p]
+        S = torch.as_tensor(S[:, (S >= 0).any(0)], device=dev)
+        W = self.weak[p]
+        W = torch.as_tensor(W[:, (W >= 0).any(0)] if W.shape[1] else W, device=dev)
+        k = self.directions(torch.as_tensor(p, device=dev))
+        a = -(2 * self.K * k @ self.g.T) - (self.g ** 2).sum(1)                 # A_gg of all reflections
+        v, va = self.potentials()
+        z = torch.zeros(1, dtype=v.dtype, device=dev)
+        v, va = torch.cat([z, v]), torch.cat([z, va])
+
+        def U(i, j):
+            """U_(i-j) = V + i V', zero where an index is padding."""
+            ii, jj = i.clamp_min(0)[:, :, None], j.clamp_min(0)[:, None, :]
+            n, c = self.idx[ii, jj], self.conj[ii, jj]
+            q, r = v[n], va[n]
+            m = torch.where(c, q.conj(), q) + 1j * torch.where(c, r.conj(), r)
+            return m * ((i >= 0)[:, :, None] & (j >= 0)[:, None, :])
+
+        aS = torch.gather(a, 1, S.clamp_min(0)) * (S >= 0)
+        A = U(S, S) + torch.diag_embed(aS).to(v.dtype)
+        kappa0 = None
+        if W.shape[1]:
+            aW = torch.gather(a, 1, W.clamp_min(0))
+            aW = torch.where(W >= 0, aW, torch.full_like(aW, 1e6))
+            Us, Uw = U(S, W), U(W, S)
+            if o.method == "bethe":
+                A = A - torch.bmm(Us / aW[:, None, :], Uw)
+            else:
+                wang = Uw / self._gap(aW[:, :, None] - aS[:, None, :])
+                B1 = torch.bmm(Us, wang)                                          # denominator A_ww - A_g'g'
+                if o.method == "wang":
+                    A = A - B1
+                else:                                                           # mean of eq. 20 and its adjoint form
+                    B2 = torch.bmm(Us / self._gap(aW[:, None, :] - aS[:, :, None]), Uw)
+                    A = A - 0.5 * (B1 + B2)
+        kn = self.K * k[:, 2]
+        t, wt = self.thicknesses()
+        psi = evolve(A, np.pi / kn, t)                                         # (T, B, n)
+        I = torch.zeros(len(p), len(self.hkl) + 1, dtype=torch.float32, device=dev)
+        Is = ((psi.real ** 2 + psi.imag ** 2) * wt[:, None, None]).sum(0)
+        I = I.scatter_add(1, torch.where(S >= 0, S, len(self.hkl)), Is)
+        if W.shape[1]:
+            M = -Uw / self._gap(aW[:, :, None] - aS[:, None, :])
+            ph = torch.exp(1j * np.pi * t[:, None, None] * (aW / kn[:, None])[None])
+            pw = torch.einsum("bws,tbs->tbw", M, psi) - ph * M[:, :, 0][None]
+            Iw = ((pw.real ** 2 + pw.imag ** 2) * wt[:, None, None]).sum(0)
+            I = I.scatter_add(1, torch.where(W >= 0, W, len(self.hkl)), Iw)
+        return I[:, :-1]
+
+    def _gap(self, d):
+        """Energy denominators, kept away from zero (a weak beam is far from the Ewald sphere, a strong one may not
+        be exactly on it)."""
+        e = 2 * self.K * max(0.25 * self.opt.s_strong, 1e-3)
+        return torch.where(d.abs() < e, torch.where(d < 0, -e, e) * torch.ones_like(d), d)
+
+    def simulate(self, patterns=None):
+        p = np.arange(len(self.tilts)) if patterns is None else np.asarray(patterns)
+        with torch.no_grad():
+            return np.concatenate([self.intensities(p[i:i + self.opt.chunk]).cpu().numpy()
+                                   for i in range(0, len(p), self.opt.chunk)])
+
+    def category(self):
+        """(patterns, reflections): 2 strong, 1 weak, 0 neglected."""
+        c = np.zeros((len(self.tilts), len(self.hkl) + 1), np.int8)
+        np.put_along_axis(c, self.weak, 1, 1)
+        np.put_along_axis(c, self.strong, 2, 1)
+        c[:, -1] = 0
+        return c[:, :-1]

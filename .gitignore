@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.ipynb_checkpoints/
+fitlarbed_results/
+*.npz
+*.h5
+*.nxs
+!docs/*.svg
+.pytest_cache/
+build/
+dist/

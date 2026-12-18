@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fitlarbed"
+dynamic = ["version"]
+description = "Structure factors from large-angle rocking-beam electron diffraction (LARBED): intensity extraction, dynamical refinement with strong and weak beams, NOMAD dashboard, SLURM GPU jobs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Christoph T. Koch" }]
+dependencies = ["numpy", "scipy", "h5py", "matplotlib", "torch"]
+
+[project.optional-dependencies]
+app = ["ipywidgets>=8", "paramiko>=3", "ase"]
+web = ["ipywidgets>=8", "paramiko>=3", "ase", "solara==1.58.2", "solara-assets==1.58.2"]
+nomad = ["ipywidgets>=8", "paramiko>=3", "ase", "solara==1.58.2", "solara-assets==1.58.2", "httpx", "websockets"]
+simulate = ["abtem>=1.0.11; python_version >= '3.11'", "pyfftw"]
+dev = ["pytest", "paramiko>=3", "ipywidgets>=8"]
+
+[project.urls]
+Repository = "https://github.com/christophys/fitLARBED"
+
+[project.entry-points.'nomad.plugin']
+fitlarbed_dashboard = "fitlarbed_nomad.dashboards:fitlarbed_dashboard"
+
+[tool.setuptools.dynamic]
+version = { attr = "fitlarbed.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["fitlarbed", "fitlarbed.*", "fitlarbed_nomad", "fitlarbed_nomad.*"]
+
+[tool.setuptools.package-data]
+fitlarbed = ["data/*.json", "_potential.c"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
