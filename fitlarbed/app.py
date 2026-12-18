@@ -736,6 +736,8 @@ class App:
         self.h_time, self.h_par = _text(d["time_fit"], "time per fit"), _int(d["max_parallel"], "fits at the same time")
         self.h_mod = _text("", "modules", placeholder="e.g. python/3.11 cuda/12.4")
         self.h_venv, self.h_mail = _text(d["venv"], "Python environment"), _text("", "e-mail")
+        self.h_token = W.Password(description="token for the cluster", style=S, layout=_lay(),
+                                  placeholder="automatic")
         self.s_stage, self.h_cmd = W.HTML(), W.Textarea(layout=W.Layout(width="98%", height="70px", display="none"))
         stage = self._button("1. store the job in NOMAD", self._stage, self.s_stage, "cloud-upload", "primary", width="260px")
         self.h_host = _text(os.environ.get("FITLARBED_SSH_HOST", ""), "login node of the cluster",
@@ -757,7 +759,11 @@ class App:
                    "back to <code>hpc_jobs/&lt;job&gt;/results</code>."),
             W.HBox([W.VBox([self.h_name, self.h_src, self.h_epochs, self.h_seeds, self.h_patt, self.h_struct]),
                     W.VBox([self.h_part, self.h_gres, self.h_acc, self.h_time, self.h_par]),
-                    W.VBox([self.h_mod, self.h_venv, self.h_mail])]), stage, self.s_stage,
+                    W.VBox([self.h_mod, self.h_venv, self.h_mail, self.h_token])]),
+            W.HTML("<small><b>token for the cluster</b>: leave empty to have one made. If your NOMAD does not allow that: "
+                   "NOMAD profile menu &gt; Settings &gt; Tokens, new token with the scopes uploads:read and "
+                   "uploads:write, and paste it here. It becomes part of the start script only.</small>"),
+            stage, self.s_stage,
             W.HTML("<hr><b>Submit directly</b><br>The password is used for this login only; it is not stored. The server "
                    "that runs this dashboard must be able to reach the login node."),
             W.HBox([W.VBox([self.h_host, self.h_user]), W.VBox([self.h_pass, self.h_code])]), self.h_trust, row,
@@ -805,12 +811,15 @@ class App:
         if not cl.token:
             raise ValueError("a NOMAD login or app token is needed to store the job (tab 1)")
         self.staged = jb.stage(d, c, cl.url, cl.token, host=self.h_host.value.strip() or "hpc",
-                               progress=lambda a, b: self.task.progress(a / b, "storing the job in NOMAD"), log=self.log)
+                               progress=lambda a, b: self.task.progress(a / b, "storing the job in NOMAD"), log=self.log,
+                               job_token=self.h_token.value)
         self.cfg = c
         self.h_cmd.value, self.h_cmd.layout.display = self.staged["command"], ""
         self.r_job.value = c["name"]
-        self._say(self.s_stage, f"stored in hpc_jobs/{c['name']} ({self.staged['files']} files); access of the cluster to "
-                                f"NOMAD is valid for {self.staged['token_days']:.0f} days")
+        self._say(self.s_stage, f"stored in hpc_jobs/{c['name']} ({self.staged['files']} files). The cluster uses "
+                                f"{self.staged['token_kind']}, valid " + (
+                                    "until the date set in NOMAD" if self.staged["token_days"] is None else
+                                    f"for {self.staged['token_days']:.0f} days"))
 
     def _login(self):
         from .submit import Cluster, SubmitError, UnknownHost

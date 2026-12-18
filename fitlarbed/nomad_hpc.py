@@ -39,6 +39,23 @@ def _q(path):
     return urllib.parse.quote(str(path or "").strip("/"))
 
 
+JOB_SCOPES = ["uploads:read", "uploads:write"]
+
+
+def _no_scope(e):
+    return "scope" in str(e).lower() and "(403)" in str(e)
+
+
+def token_days_left(token):
+    """Days until a token with a readable expiry (JWT) ends; None for other tokens, such as personal access tokens."""
+    try:
+        part = str(token).split(".")[1]
+        exp = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("exp")
+        return None if exp is None else (float(exp) - time.time()) / 86400
+    except (IndexError, ValueError, TypeError, AttributeError):
+        return None
+
+
 class Api:
     """NOMAD API v1 (urllib only) with retries: network errors, 5xx, 429 and "upload is being processed"."""
 
@@ -50,11 +67,11 @@ class Api:
         self.log = log or (lambda m: None)
         self.opener = opener or urllib.request.urlopen
 
-    def request(self, method, path, params=None, data=None, raw=False):
+    def request(self, method, path, params=None, data=None, raw=False, ctype="application/octet-stream"):
         q = ("?" + urllib.parse.urlencode(params)) if params else ""
         hdr = {"Accept": "*/*" if raw else "application/json", "Authorization": "Bearer " + self.token}
         if data is not None:
-            hdr["Content-Type"] = "application/octet-stream"
+            hdr["Content-Type"] = ctype
         delay = 5.0
         for attempt in range(self.retries + 1):
             req = urllib.request.Request(self.url + path + q, data=data, headers=hdr, method=method)
@@ -135,21 +152,47 @@ class Api:
             p.update(offset=int(offset), length=int(length))
         return self.request("GET", "/uploads/%s/raw/%s" % (_q(upload_id), _q(path)), p, raw=True)
 
-    def app_token(self, days=30):
-        """A long-lived app token (the dashboard's login token expires after hours): the longest of ``days``
-        that this NOMAD allows (its maximum is a setting, one month by default)."""
-        last = None
-        for d in sorted({float(days), 30.0, 14.0, 7.0, 1.0}, reverse=True):
-            if d > float(days):
-                continue
+    def job_token(self, days=30, name="fitLARBED"):
+        """A token for the cluster: (token, days it is valid or None if unknown, what it is).
+
+        1. NOMAD >= 1.4.3: a new personal access token that may only read and write uploads,
+        2. older versions: a new app token,
+        3. if this token is not allowed to create others (it is a personal or app token itself): this token, if it
+           lives long enough.  A browser login expires within minutes or hours and is of no use for a job."""
+        wish = [d for d in sorted({float(days), 30.0, 14.0, 7.0, 1.0}, reverse=True) if d <= float(days)]
+        errors = []
+        for d in wish:
+            body = {"metadata": {"name": str(name)[:60], "scopes": JOB_SCOPES,
+                                 "description": "cluster job, made by the fitLARBED dashboard"},
+                    "expires_in_days": max(1, int(d))}
+            try:
+                r = self.request("POST", "/auth/pats", data=json.dumps(body).encode(), ctype="application/json")
+                if r.get("raw_token"):
+                    return r["raw_token"], d, "personal access token (uploads only)"
+            except TransferError as e:
+                errors.append(str(e))
+                if "(404)" in str(e) or "(405)" in str(e) or _no_scope(e):
+                    break                                             # not available, or not allowed at all
+        for d in wish:
             try:
                 r = self.request("GET", "/auth/app_token", {"expires_in": int(d * 86400)})
-                tok = r.get("app_token")
-                if tok:
-                    return tok, d
+                if r.get("app_token"):
+                    return r["app_token"], d, "app token"
             except TransferError as e:
-                last = e
-        raise TransferError("NOMAD did not issue an app token (%s)" % last)
+                errors.append(str(e))
+                if _no_scope(e):
+                    break
+        if any(_no_scope(e) for e in errors):
+            left = token_days_left(self.token)
+            if left is None or left > 0.5:
+                return self.token, left, "the token entered in tab 1"
+            raise TransferError(
+                "the token in use is valid for only %.1f more hours and may not create another one. Make a personal "
+                "access token in NOMAD (profile menu > Settings > Tokens, scopes uploads:read and uploads:write) and "
+                "enter it in tab 4, 'token for the cluster'" % (24 * max(left, 0)))
+        raise TransferError("NOMAD did not issue a token for the job (%s). Make a personal access token in NOMAD "
+                            "(profile menu > Settings > Tokens, scopes uploads:read and uploads:write) and enter it in "
+                            "tab 4, 'token for the cluster'" % (errors[-1] if errors else "no answer"))
 
     # ------------------------------------------------------------------ writing
     def put(self, upload_id, folder, name, data):

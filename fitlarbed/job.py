@@ -150,13 +150,19 @@ def export(job_dir, cfg, intensities=None):
     return job_dir
 
 
-def stage(job_dir, cfg, api_url, token, host="hpc", token_days=30, progress=None, log=print, api=None):
-    """Store the job folder in the NOMAD project cfg["nomad"] and make the start script with an app token for the
+def stage(job_dir, cfg, api_url, token, host="hpc", token_days=30, progress=None, log=print, api=None,
+          job_token=""):
+    """Store the job folder in the NOMAD project cfg["nomad"] and make the start script with a token for the
     cluster (part of the script only, never stored in NOMAD).  Returns dict(script, command, token_days, files)."""
     from . import nomad_hpc as nh
     nm, s = cfg["nomad"], cfg["slurm"]
     api = api or nh.Api(api_url, token, log=log)
-    tok, days = api.app_token(token_days)
+    if str(job_token).strip():
+        tok = str(job_token).strip()
+        days, kind = nh.token_days_left(tok), "the token entered for the cluster"
+        nh.Api(api_url, tok, log=log, retries=1).listdir(nm["upload_id"])                 # fails here, not on the cluster
+    else:
+        tok, days, kind = api.job_token(token_days, name="fitLARBED " + cfg["name"])
     items = []
     for root, dirs, files in os.walk(job_dir):
         skip = ("__pycache__",) + (("runs", "logs", "data", "report") if root == job_dir else ())
@@ -168,7 +174,8 @@ def stage(job_dir, cfg, api_url, token, host="hpc", token_days=30, progress=None
     nh.push(api, nm["upload_id"], items, nm["folder"], nm.get("chunk_mb", nh.DEFAULT_CHUNK_MB), progress, log)
     script = nh.bootstrap_script(cfg["name"], api_url, nm["upload_id"], nm["folder"], tok, modules=s["modules"],
                                  venv=s["venv"], chunk_mb=nm.get("chunk_mb", nh.DEFAULT_CHUNK_MB), torch=s["torch"])
-    return dict(script=script, command=nh.start_command(script, host, cfg["name"]), token_days=days, files=len(items))
+    return dict(script=script, command=nh.start_command(script, host, cfg["name"]), token_days=days, token_kind=kind,
+                files=len(items))
 
 
 # ---------------------------------------------------------------------------------------------- steps
