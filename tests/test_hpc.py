@@ -142,6 +142,56 @@ def test_dashboard_to_cluster_and_back(cluster, tmp_path):
     assert jb.todo(jb.load_config(str(job / "config.json"))) == ""
     click(a, "log out")
     assert a.cluster is None
+    b = App(work_dir=str(tmp_path / "other"))                                      # a new session without the raw data
+    b.w_url.value, b.w_token.value, b.w_upload.value, b.w_crystal.value = nomad.url, TOKEN, "U1", "Bi2Se3"
+    click(b, "find in NOMAD")
+    assert b.w_stored.value == "hpc_jobs/job_1/results/intensities.npz", b.s_ext.value
+    click(b, "load from NOMAD")
+    assert "loaded from NOMAD" in b.s_ext.value, b.s_ext.value
+    assert np.allclose(b.frame().crystal.cell, a.frame().crystal.cell) and np.allclose(b.frame().zone, a.frame().zone)
+    assert np.allclose(b.frame().gx, a.frame().gx) and b.h_src.value == "npz" and b.job_config()["intensities"]
+
+
+def test_stored_intensities_come_back_with_the_crystal(tmp_path):
+    from fitlarbed.extract import Intensities
+    nomad, n = MockNomad(), 3000
+    r = np.random.default_rng(0)
+    q = Intensities(np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0], [2, 2, 0]]), r.normal(size=(n, 2)) * 9,
+                    r.uniform(size=(n, 4)), np.ones((n, 4)), np.ones((n, 4), bool), meta=dict(energy_eV=2e5))
+    a = App(work_dir=str(tmp_path / "a"))
+    a.w_url.value, a.w_token.value, a.w_upload.value = nomad.url, TOKEN, "U1"
+    a.w_crystal.value, a.w_zone.value, a.w_u.value, a.inten = "beta-Ga2O3", "0 1 0", 1.5, q
+    a._remember()
+    click(a, "store in NOMAD")
+    assert "stored in" in a.s_ext.value, a.s_ext.value
+    b = App(work_dir=str(tmp_path / "b"))
+    b.w_url.value, b.w_token.value, b.w_upload.value = nomad.url, TOKEN, "U1"
+    click(b, "find in NOMAD")
+    click(b, "load from NOMAD")
+    assert np.allclose(b.inten.I, q.I) and np.allclose(b.frame().crystal.uiso, a.frame().crystal.uiso), b.s_ext.value
+    assert b.w_zone.value == "0 1 0" and np.allclose(b.frame().g(q.hkl), a.frame().g(q.hkl))
+    p = tmp_path / "big" / "intensities.npz"                                       # sent in parts by a cluster job
+    p.parent.mkdir()
+    a.inten.save(str(p))
+    nh.push(nh.Api(nomad.url, TOKEN), "U1", [(str(p), "intensities.npz")], "hpc_jobs/j/results", chunk_mb=.001)
+    assert "hpc_jobs/j/results/intensities.npz.parts.json" in nomad.uploads["U1"]
+    b.w_stored.value = "hpc_jobs/j/results/intensities.npz"
+    b.inten = None
+    click(b, "load from NOMAD")
+    assert np.allclose(b.inten.I, q.I), b.s_ext.value
+
+
+def test_missing_ssh_library(tmp_path, monkeypatch):
+    from fitlarbed import submit
+    monkeypatch.setattr(submit, "has_ssh", lambda: False)
+    a = App(work_dir=str(tmp_path))
+    assert any("paramiko" in getattr(w, "value", "") for w in a.h_lib.children)
+    with pytest.raises(SubmitError, match="pip install paramiko"):
+        Cluster("host", "me").connect("x")
+    monkeypatch.setattr(submit, "install_ssh", lambda log: None)
+    click(a, "install paramiko")
+    assert "installed" in a.s_lib.value
+    assert "administrators" in App(work_dir=str(tmp_path), server_mode=True).h_lib.children[0].value
 
 
 def test_no_password_without_https(tmp_path):

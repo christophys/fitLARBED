@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import re
 import shlex
+import subprocess
+import sys
 import time
 
 from . import nomad_hpc
@@ -20,6 +23,20 @@ from . import nomad_hpc
 
 class SubmitError(RuntimeError):
     pass
+
+
+def has_ssh():
+    importlib.invalidate_caches()
+    return importlib.util.find_spec("paramiko") is not None
+
+
+def install_ssh(log=lambda t: None):
+    """Install paramiko into the Python environment that runs this program."""
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "paramiko>=3"], capture_output=True, text=True)
+    if r.returncode or not has_ssh():
+        log((r.stdout + r.stderr)[-3000:])
+        raise SubmitError("the installation failed (details in the log). Run this in a terminal and restart the "
+                          f'dashboard:  "{sys.executable}" -m pip install paramiko')
 
 
 class UnknownHost(SubmitError):
@@ -69,6 +86,9 @@ class Cluster:
         """Log in with password, or keyboard-interactive with password and one-time code."""
         import socket
 
+        if not has_ssh():
+            raise SubmitError("the Python package 'paramiko' (SSH) is missing on the computer that runs this dashboard. "
+                              f'Install it with:  "{sys.executable}" -m pip install paramiko')
         import paramiko
         self.close()
         try:

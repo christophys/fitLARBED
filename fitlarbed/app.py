@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 import traceback
@@ -58,6 +59,9 @@ def _hkl(text):
 
 def _vectors(text, n):
     return tuple(_floats(t, n) for t in text.split(";") if t.strip())
+
+
+STORED = "as stored with the intensities"
 
 
 class Subset:
@@ -260,7 +264,7 @@ class App:
         self.task = Task()
         self.data = self.state = self.inten = self.fit = self.cfg = self.staged = self.cluster = None
         self.sources = []                              # [(upload id or "", path)] of the open data set
-        self.crystal_file = None
+        self.stored_crystal = None                     # crystal that came with loaded intensities
         self.logbox = W.Textarea(layout=W.Layout(width="98%", height="120px"), disabled=True)
         tabs = [("1 Data", self._tab_data()), ("2 Intensities", self._tab_extract()), ("3 Model and fit",
                 self._tab_fit()), ("4 GPU cluster", self._tab_hpc()), ("5 Results", self._tab_results())]
@@ -356,7 +360,9 @@ class App:
             self.m_s1.value, self.m_s2.value, self.m_t.value = 0.004, 0.015, 1350
 
     def frame(self, oriented=True):
-        if self.w_crystal.value == "CIF file":
+        if self.w_crystal.value == STORED:
+            c = cr.Crystal.from_dict(self.stored_crystal)
+        elif self.w_crystal.value == "CIF file":
             v = self.w_cif.value
             if not v:
                 raise ValueError("upload a CIF file")
@@ -461,6 +467,10 @@ class App:
         self.i_shape = self._image()
         up = W.FileUpload(accept=".npz", multiple=False, description="load intensities", layout=_lay("230px"))
         up.observe(lambda c: self._load_int(c["new"]), "value")
+        self.w_stored = W.Combobox(description="stored in NOMAD", style=S, layout=_lay("560px"), ensure_option=False,
+                                   placeholder="find them, or enter the path of an intensities.npz")
+        stored = W.HBox([self.w_stored, self._button("find in NOMAD", self._find_int, self.s_ext, "list", width="150px"),
+                         self._button("load from NOMAD", self._load_nomad, self.s_ext, "cloud-download", width="170px")])
         return W.VBox([
             W.HTML("Every reflection is summed inside an aperture; the diffuse background is a plane fitted to a ring "
                    "around it. For <b>small crystals</b> the shape transform belongs to the Bragg intensity, and its "
@@ -471,7 +481,8 @@ class App:
             W.HBox([W.VBox([self.w_mode, self.w_gmax, self.w_enc, self.w_rin, self.w_ring, self.w_facets, self.w_tails]),
                     W.VBox([self.w_beam, self.w_basis, self.w_lag, self.w_smax, self.w_film, self.w_step, self.w_prof,
                             self.w_dist])]),
-            b, up, self.s_ext, self.i_prep, self.w_shape, self.i_shape, self.i_maps])
+            b, W.HTML("<b>Intensities extracted before</b>: from the NOMAD project of tab 1, or from a file"), stored, up,
+            self.s_ext, self.i_prep, self.w_shape, self.i_shape, self.i_maps])
 
     def settings(self):
         lag = self.w_lag.value.strip()
@@ -536,14 +547,14 @@ class App:
         fr, s = self.frame(False), self.settings()
         self.inten, self.state = pl.run(d, fr, s, self.task.progress, self.task.stop)
         self._show_state(self.state, "Extracted")
-        self.inten.save(os.path.join(self.work_dir, "intensities.npz"))
+        self._remember()
         self._maps()
 
     def _extract3d(self, d):
         from .pipeline3d import run3d
         c = self.frame(False).crystal
         self.inten, self.state = run3d(d, c, self.settings3d(), self.task.progress, self.task.stop)
-        self.inten.save(os.path.join(self.work_dir, "intensities.npz"))
+        self._remember()
         for n in self.state.notes:
             self.log(n)
         self._say(self.s_ext, "Extracted: " + "; ".join(self.state.notes))
@@ -590,11 +601,90 @@ class App:
             return
         f = v[0] if isinstance(v, (list, tuple)) else next(iter(v.values()))
         try:
-            self.inten = ex.Intensities.load(io.BytesIO(bytes(f["content"])))
-            self._say(self.s_ext, f"{self.inten.I.shape[0]} patterns, {self.inten.I.shape[1]} reflections loaded")
-            self._maps()
+            self._use(ex.Intensities.load(io.BytesIO(bytes(f["content"]))))
         except Exception as e:  # noqa: BLE001
             self._say(self.s_ext, e, False)
+
+    def _remember(self):
+        """Keep crystal and axes with the intensities, so that they can be used again later."""
+        c = self.frame(False).crystal
+        self.inten.meta["specimen"] = dict(crystal=c.to_dict(), zone=self.w_zone.value, g1=self.w_g1.value,
+                                           g2=self.w_g2.value)
+        self.inten.save(os.path.join(self.work_dir, "intensities.npz"))
+
+    def _use(self, q, where="", specimen=None):
+        """Continue with intensities that were extracted before."""
+        self.inten, self.state, self.fit = q, None, None
+        sp = q.meta.get("specimen") or specimen
+        self.w_mode.value = "2d" if not q.meta.get("frame") else "film" if q.meta.get("rods") else "crystal"
+        if sp:
+            self.stored_crystal = sp["crystal"]
+            self.w_crystal.options = list(cr.PRESETS) + ["CIF file", STORED]
+            self.w_crystal.value, self.w_u.value = STORED, 1.0
+            self.w_zone.value, self.w_g1.value, self.w_g2.value = sp["zone"], sp["g1"], sp.get("g2") or self.w_g2.value
+        if self.data is None:
+            self.h_src.value = "npz"                                       # no raw data open: send these to the cluster
+        self._maps()
+        self._say(self.s_ext, f"{q.I.shape[0]} patterns, {q.I.shape[1]} reflections loaded{where}. " + (
+            f"Crystal: {sp['crystal'].get('name') or 'as stored'}" if sp else
+            f"The file does not say which crystal it is: check tab 1 (now {self.w_crystal.value})"))
+
+    def _find_int(self):
+        """Intensities in the project: stored from this tab (fitlarbed/) and extracted by cluster jobs (hpc_jobs/)."""
+        cl, up, out = self.client(), self._target(), []
+        for base, subs in (("fitlarbed", ("",)), ("hpc_jobs", ("results/", ""))):
+            try:
+                d = sorted((n for n, f, _ in cl.listdir(up, base) if not f), reverse=True)
+            except NomadError as e:
+                if "(404)" not in str(e):
+                    raise
+                continue
+            for i, n in enumerate(d):
+                self.task.progress(i / len(d), f"looking in {base}/{n}")
+                for sub in subs:
+                    try:
+                        have = {m for m, f, _ in cl.listdir(up, f"{base}/{n}/{sub}".rstrip("/")) if f}
+                    except NomadError as e:
+                        if "(404)" not in str(e):
+                            raise
+                        continue
+                    if have & {"intensities.npz", "intensities.npz.parts.json"}:
+                        out.append(f"{base}/{n}/{sub}intensities.npz")
+                        break
+        self.w_stored.options = out
+        if out and not self.w_stored.value:
+            self.w_stored.value = out[0]
+        self._say(self.s_ext, f"{len(out)} set(s) of intensities in this project", bool(out))
+
+    def _load_nomad(self):
+        from . import nomad_hpc as nh
+        path = self.w_stored.value.strip().strip("/")
+        if not path.endswith(".npz") or ".." in path.split("/"):
+            raise ValueError("choose one of the stored intensities ('find in NOMAD'), or enter the path of an .npz file")
+        cl, up = self.client(), self._target()
+        api, folder, name = nh.Api(cl.url, cl.token, log=self.log, retries=2), *(["", *path.rsplit("/", 1)][-2:])
+        show = lambda p, a, b, t: self.task.progress(a / max(b, 1), "loading " + name)
+        with tempfile.TemporaryDirectory() as d:
+            local, man = os.path.join(d, name), path + nh.MANIFEST
+            if api.stat(up, path) is None and api.stat(up, man) is not None:             # a large file, sent in parts
+                nh.download(api, up, man, local + nh.MANIFEST, progress=show)
+                with open(local + nh.MANIFEST) as f:
+                    parts = json.load(f)["parts"]
+                for p in parts:
+                    if os.path.basename(p) != p:
+                        raise ValueError("invalid list of parts")
+                    nh.download(api, up, f"{folder}/{p}".strip("/"), os.path.join(d, p), progress=show)
+                nh.join_parts(local + nh.MANIFEST)
+            else:
+                nh.download(api, up, path, local, progress=show)
+            q = ex.Intensities.load(local)
+            m = re.match(r"(hpc_jobs/[^/]+)/", path)
+            sp = None
+            if m and not q.meta.get("specimen") and api.stat(up, m[1] + "/config.json") is not None:     # cluster job
+                c = json.loads(api.read(up, m[1] + "/config.json"))
+                t = lambda v: " ".join(f"{x:g}" for x in v)
+                sp = dict(crystal=c["crystal"], zone=t(c["zone"]), g1=t(c["gx"]))
+        self._use(q, " from NOMAD", sp)
 
     def _maps(self, model=None, img=None):
         """LARBED patterns (intensity against tilt) of the strongest reflections; with a model below them."""
@@ -795,6 +885,7 @@ class App:
                                   placeholder="automatic")
         self.s_stage, self.h_cmd = W.HTML(), W.Textarea(layout=W.Layout(width="98%", height="70px", display="none"))
         stage = self._button("1. store the job in NOMAD", self._stage, self.s_stage, "cloud-upload", "primary", width="260px")
+        self.h_lib = W.VBox(self._ssh_library())
         self.h_host = _text(os.environ.get("FITLARBED_SSH_HOST", ""), "login node of the cluster",
                             placeholder="hpc.example.org")
         self.h_user = _text("", "user name")
@@ -821,10 +912,32 @@ class App:
             stage, self.s_stage,
             W.HTML("<hr><b>Submit directly</b><br>The password is used for this login only; it is not stored. The server "
                    "that runs this dashboard must be able to reach the login node."),
+            self.h_lib,
             W.HBox([W.VBox([self.h_host, self.h_user]), W.VBox([self.h_pass, self.h_code])]), self.h_trust, row,
             self.s_ssh, self.h_out,
             W.HTML("<b>Or submit from your computer</b> (ssh key, VPN): run this command in a terminal. It contains an "
                    "access token, so do not pass it on."), self.h_cmd])
+
+    def _ssh_library(self):
+        """Nothing if the SSH library is there; else a note, and a button that installs it (own computer only)."""
+        from .submit import has_ssh
+        if has_ssh():
+            return []
+        t = ("<b style='color:#b00020'>The Python package 'paramiko' (SSH) is missing here</b>; it is needed for the direct "
+             "login. ")
+        if self.server_mode:
+            return [W.HTML(t + "Please ask the administrators of this NOMAD installation to install it, or use the command "
+                               "below.")]
+        self.s_lib = W.HTML()
+        return [W.HTML(t + "Install it with this button, or use the command below."),
+                self._button("install paramiko", self._install_ssh, self.s_lib, "download", "warning"), self.s_lib]
+
+    def _install_ssh(self):
+        from .submit import install_ssh
+        self.task.progress(.3, "installing paramiko")
+        install_ssh(self.log)
+        self._say(self.s_lib, "installed; you can log in now")
+        self.h_lib.children = [self.s_lib]
 
     def job_config(self):
         raw = self.h_src.value == "raw"

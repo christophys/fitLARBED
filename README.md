@@ -21,7 +21,7 @@ In Jupyter: `from fitlarbed.app import App; App().ui`
 | Tab | What it does |
 |---|---|
 | 1 Data | opens the `.nxs` files of one scan from a NOMAD project (read on demand) or from disk; crystal and zone axis |
-| 2 Intensities | lattice (one zone axis, 3D, or thin film), lens distortion, spot shape, intensities; particle shape from the streaks |
+| 2 Intensities | lattice (one zone axis, 3D, or thin film), lens distortion, spot shape, intensities; loads intensities stored in NOMAD; particle shape from the streaks |
 | 3 Model and fit | beam selection, thickness, test fits, comparison with the measured LARBED maps |
 | 4 GPU cluster | stores the job in NOMAD and submits it with address, user name and password, or with a command |
 | 5 Results | reads progress and results of the cluster jobs from NOMAD |
