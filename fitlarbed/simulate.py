@@ -14,16 +14,14 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import hashlib
 import json
 import os
-import subprocess
-import tempfile
 import time
 from dataclasses import asdict, dataclass
 
 import numpy as np
 
+from . import _clib
 from . import crystal as cr
 
 
@@ -57,29 +55,11 @@ def disc_tilts(radius, step_mrad, rotation_deg=0.0):
     return ij, ij * step_mrad @ np.array([[np.cos(a), np.sin(a)], [-np.sin(a), np.cos(a)]])
 
 
-def _lib():
-    src = os.path.join(os.path.dirname(__file__), "_potential.c")
-    with open(src, "rb") as f:
-        tag = hashlib.sha1(f.read()).hexdigest()[:12]
-    d = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "fitlarbed")
-    try:
-        os.makedirs(d, mode=0o700, exist_ok=True)
-    except OSError:
-        d = tempfile.mkdtemp(prefix="fitlarbed_")
-    so = os.path.join(d, f"potential_{tag}.so")
-    if not os.path.exists(so):
-        tmp = so + f".{os.getpid()}"
-        subprocess.run([os.environ.get("CC", "cc"), "-O3", "-march=native", "-ffast-math", "-shared", "-fPIC", src,
-                        "-o", tmp, "-lm"], check=True)
-        os.replace(tmp, so)
-    return ctypes.CDLL(so)
-
-
 class Simulator:
     RC, NR, NZ, RMIN = 4.0, 801, 201, 0.05
 
     def __init__(self, frame, opt: SimOptions):
-        self.frame, self.opt, self.lib = frame, opt, _lib()
+        self.frame, self.opt, self.lib = frame, opt, _clib.load("_potential")
         c = frame.crystal
         self.elements = list(dict.fromkeys(c.symbols))
         self._tables()

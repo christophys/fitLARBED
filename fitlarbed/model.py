@@ -20,11 +20,13 @@ so measured weak reflections enter the fit as well, and with them structure fact
 """
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 
+from . import _clib
 from . import crystal as cr
 
 TAYLOR, THETA = 12, 2.5
@@ -94,8 +96,41 @@ class _Evolve(torch.autograd.Function):
         return GA, (e * t).sum(0), gt
 
 
+class _EvolveCPU(torch.autograd.Function):
+    """The same in C (complex64 on the CPU): every pattern with its own number of beams and steps."""
+
+    @staticmethod
+    def forward(ctx, A, c, t):
+        A, c, t = A.resolve_conj().contiguous(), c.contiguous(), t.contiguous()
+        B, n, _ = A.shape
+        psi = torch.empty((len(t), B, n), dtype=torch.complex64)
+        _c().evolve(_ptr(A), B, n, _ptr(c), _ptr(t), len(t), _ptr(psi))
+        ctx.save_for_backward(A, c, t)
+        return psi
+
+    @staticmethod
+    def backward(ctx, gY):
+        A, c, t = ctx.saved_tensors
+        B, n, _ = A.shape
+        gY = gY.resolve_conj().contiguous()
+        GA, d = torch.empty_like(A), torch.empty_like(gY)
+        _c().evolve_adjoint(_ptr(A), B, n, _ptr(c), _ptr(t), len(t), _ptr(gY), _ptr(GA), _ptr(d))
+        e = (gY.conj() * 1j * d).real.sum(2)
+        return GA, (e * t).sum(0), e * c
+
+
+def _ptr(x):
+    return ctypes.c_void_p(x.data_ptr())
+
+
+def _c():
+    return _clib.optional("_evolve", "-fopenmp") or _clib.optional("_evolve")
+
+
 def evolve(A, c, t):
     t = t if t.dim() == 2 else t[:, None].expand(-1, A.shape[0])
+    if A.device.type == "cpu" and A.dtype == torch.complex64 and _c() is not None:
+        return _EvolveCPU.apply(A, c.to(torch.float32), t.to(torch.float32))
     return _Evolve.apply(A, c, t)
 
 

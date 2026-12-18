@@ -33,7 +33,7 @@ version = { attr = "fitlarbed.__version__" }
 include = ["fitlarbed", "fitlarbed.*", "fitlarbed_nomad", "fitlarbed_nomad.*"]
 
 [tool.setuptools.package-data]
-fitlarbed = ["data/*.json", "_potential.c"]
+fitlarbed = ["data/*.json", "*.c"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

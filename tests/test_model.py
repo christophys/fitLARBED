@@ -45,6 +45,27 @@ def test_evolve_matches_expm_and_gradient():
     assert abs(num - a[0].grad[0, 2, 3].real.item()) < 1e-4 * abs(num) + 1e-5
 
 
+def test_c_kernel_equals_torch():
+    from fitlarbed.model import _c, _Evolve, _EvolveCPU
+    if _c() is None:
+        return                                                               # no compiler
+    rng = np.random.default_rng(3)
+    A = torch.tensor(rng.normal(size=(3, 20, 20)) * .03 + 1j * rng.normal(size=(3, 20, 20)) * .03, dtype=torch.complex64)
+    A = A + torch.diag_embed(torch.tensor(rng.uniform(-2, 2, (3, 20)))).to(A.dtype)
+    A[1, 12:], A[1, :, 12:] = 0, 0
+    w = torch.tensor(rng.uniform(size=(2, 3, 20)), dtype=torch.float32)
+    out = []
+    for f in (_Evolve, _EvolveCPU):
+        x = [A.clone().requires_grad_(), torch.tensor([.08, .07, .075], requires_grad=True),
+             torch.tensor([[100.] * 3, [300.] * 3], requires_grad=True)]
+        y = f.apply(*x)
+        ((y.abs() ** 2) * w).sum().backward()
+        out.append([y.detach()] + [v.grad for v in x])
+    out[0][1][1, 12:], out[0][1][1, :, 12:] = 0, 0                           # padded part: not computed in C
+    for a, b in zip(*out):
+        assert (a - b).abs().max() < 2e-4 * a.abs().max()
+
+
 def test_weak_beams_approach_the_full_matrix():
     full = model(T, gmax=2.4, selection="excitation", s_strong=1.0, s_weak=0.0)
     I = full.simulate()
