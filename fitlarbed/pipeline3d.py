@@ -361,6 +361,84 @@ def orient_film(inten, offsets, crystal, g1, g2, energy_eV, thickness, scale, n_
     return best
 
 
+def refine_film(inten, frame, energy_eV, layers=(1, 2, 3, 4, 5, 6, 8), n_patterns=350, g_range=(.1, 1.35),
+                progress=None):
+    """Tilt map and orientation of a film from the positions of the maxima on the rods, without structure factors.
+
+    Every rod is a sum of maxima at the allowed places l (of the crystal or of a twin rotated by 180 degrees about the
+    normal), each with a free height, on a constant background; their common profile is a mixture of sinc^2 of
+    `layers` repeats.  The absolute scale of the tilts follows from the bands of +g and -g, which are lambda |g| apart.
+    Returns dict(tilts: corrected tilts (mrad), M, offset, R)."""
+    from scipy.optimize import least_squares, nnls
+    X, n0, K = frame.crystal, frame.normal, 1 / cr.wavelength(energy_eV)
+    ax = int(np.argmax([abs(v) for v in frame.surface])) if len(frame.surface) else 2
+    e = np.eye(3, dtype=int)[ax]
+    cs = float(np.linalg.norm(X.g(e)))
+    G = frame.g(inten.hkl)
+    gp = G - (G @ n0)[:, None] * n0
+    r = np.linalg.norm(gp, axis=1)
+    J = [j for j in np.argsort(r) if g_range[0] < r[j] < g_range[1] and inten.valid[:, j].mean() > .2]
+    flat = inten.hkl * (1 - e)
+    LL = np.arange(-12, 13)
+    allowed = {}
+    for j in J:
+        ok = np.zeros(len(LL), bool)
+        for s in (1, -1):
+            ok |= cr.lattice_allowed(X, s * flat[j] + LL[:, None] * e)
+        allowed[j] = LL[ok]
+    step = min([np.diff(v).min() for v in allowed.values() if len(v) > 1] + [1])
+    t = inten.tilts
+    sel = np.arange(len(t))[:: max(1, len(t) // n_patterns)]
+    q = np.array(layers, float) / (max(int(round(_repeat(X, e))), 1) * cs)         # thickness of whole layers
+
+    def place(p, j, tt):
+        k = K * cr.directions(tt @ (np.eye(2) + p[2:6].reshape(2, 2)).T + p[:2] * 1e3)
+        a, b = k @ n0, 2 * k @ gp[j] + gp[j] @ gp[j]
+        return -a + np.sqrt(np.maximum(a * a - b, 0))
+
+    def resid(p, full=False):
+        out, num, den = [], 0.0, 0.0
+        for j in J:
+            i = sel[inten.valid[sel, j]]
+            if len(i) < 40:
+                continue
+            I = inten.I[i, j]
+            w = 1 / (.08 * np.abs(I) + .03 * max(np.percentile(I, 99), 1e-9))
+            z = place(p, j, t[i])
+            ls = allowed[j][(allowed[j] * cs > z.min() - cs) & (allowed[j] * cs < z.max() + cs)]
+            A = np.stack([np.ones(len(z))] + [np.sinc((z - l * cs) * T) ** 2 for l in ls for T in q], 1)
+            c = nnls(A * w[:, None], I * w)[0]
+            d = (A @ c - I)
+            num, den = num + np.abs(d).sum(), den + np.abs(I).sum()
+            d = d * w
+            out.append(d / np.sqrt(1 + (d / 4) ** 2) / np.sqrt(len(i)))
+        return (np.concatenate(out), num / den) if full else np.concatenate(out)
+    starts = []
+    for sc in (-.1, 0, .1, .2):                                        # the recorded tilts may be off by 10 - 20 %
+        for a in (-.06, 0, .06):
+            p = np.r_[0, 0, sc, -a, a, sc]
+            starts.append((float((resid(p) ** 2).sum()), p))
+    starts.sort(key=lambda v: v[0])
+    best = None
+    xs = np.r_[.005, .005, [.02] * 4]
+    for i, (_, p) in enumerate(starts[:3]):
+        f = least_squares(resid, p, x_scale=xs, diff_step=1e-3, max_nfev=10)
+        if best is None or f.cost < best.cost:
+            best = f
+        if progress:
+            progress((i + 1) / 3, "tilt map of the film")
+    p = best.x
+    M = np.eye(2) + p[2:6].reshape(2, 2)
+    return dict(tilts=t @ M.T + p[:2] * 1e3, M=M, offset=p[:2] * 1e3, R=float(resid(p, True)[1]), step=int(step))
+
+
+def _repeat(crystal, e):
+    """Number of layers per cell along e that the lattice centring produces (3 for rhombohedral, hexagonal axes)."""
+    l = np.arange(1, 13)
+    ok = cr.lattice_allowed(crystal, l[:, None] * e)
+    return l[ok][0] if ok.any() else 1
+
+
 def extract_film(data, crystal, s, progress=None, stop=None):
     """Two-dimensional lattice -> rod intensities -> orientation.  Returns (Intensities, State3D)."""
     from . import pipeline as pl
@@ -376,7 +454,7 @@ def extract_film(data, crystal, s, progress=None, stop=None):
     es = ExtractSettings(g1=s.g1, g2=s.g2, gmax=s.gmax, beam=s.beam, scale=s.scale, calibrate=False, ring_width=6)
     q, st2 = pl.run(data, flat, es, _part(progress, 0, .7), stop, hkl=h)
     o = orient_film(q, st2.offsets, crystal, s.g1, s.g2, data.energy_eV, s.thickness, s.scale or data.scale,
-                    progress=_part(progress, .7, 1))
+                    progress=_part(progress, .7, .9))
     st = State3D(centres=st2.centres, offsets=st2.offsets, hkl=o["hkl"], thickness=o["thickness"], tilt_map=o["M"])
     st.frame = cr.Frame(crystal, (0, 0, 1), tuple(s.g1), matrix=o["R"], surface=s.surface or tuple(
         np.eye(3, dtype=int)[int(np.argmax(np.abs(np.cross(s.g1, s.g2))))].tolist()))
@@ -386,6 +464,13 @@ def extract_film(data, crystal, s, progress=None, stop=None):
     q = ex.Intensities(o["hkl"], data.tilts @ o["M"].T, q.I, q.sigma, q.valid, q.bg, q.raw,
                        dict(energy_eV=data.energy_eV, settings=asdict(s), frame=st.frame.to_dict(), rods=True,
                             thickness=o["thickness"], notes=list(st.notes)))
+    r = refine_film(q, st.frame, data.energy_eV, progress=_part(progress, .9, 1))
+    q.tilts = r["tilts"]
+    sv = np.linalg.svd(r["M"])[1]
+    st.tilt_map = r["M"] @ st.tilt_map
+    st.notes.append(f"tilts corrected with the places of the maxima on the rods: scale {sv[0]:.2f} / {sv[1]:.2f}, offset "
+                    f"{r['offset'][0]:.0f}, {r['offset'][1]:.0f} mrad (residual {100 * r['R']:.0f} % with free heights)")
+    q.meta["notes"] = list(st.notes)
     st.orientation = o
     return q, st
 

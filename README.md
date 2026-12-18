@@ -70,6 +70,10 @@ inverse of the largest second-order (multiple-scattering) coefficient; the weigh
 **Particle shape** (`shape.py`). Streaks of the mean spot along the face normals, 1/(2π²Lq²) of its intensity per unit of q
 and side, give the mean particle width L, which can be compared with the fitted thickness.
 
+**Uneven specimens.** If the beam moves over the specimen during the scan, crystal tilt, thickness, twin share and bending inside
+the beam can be smooth maps over the beam tilt (bicubic splines; `ModelOptions.field`, tab 3 *Uneven specimen*). Check them with
+tilts withheld from the fit.
+
 **Fit** (`fit.py`). Parameters: U_g (relative to the magnitude expected from the composition, with a weak prior of that
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
 is computed, not the matrix exponential; CPUs use a small C kernel, GPUs torch.
@@ -105,9 +109,19 @@ to 300 epochs reaches the accuracy of the start from the known structure.
 **K₂Nb₁₄O₃₆, measured** (`examples/knbo_fit.py`; NOMAD project _K5C0N-2T3qGu66J5qonkQ): indexed in 3D without hints; Friedel
 pairs agree within 7–21 %. The refinement from cell and composition alone is not converged (withheld tilts: R = 64 %).
 
-**Bi₂Se₃ film, measured** (`examples/bi2se3_fit.py`; NOMAD project xIocFzVpS36t0x4NHSDZtg): six quintuple layers, tilted by 8.4°,
-twinned 60 : 40. The stacking of the twins is not understood yet, and the structure factors are not determined (R = 30 % for very
-different solutions).
+**Bi₂Se₃ film, measured** (`examples/bi2se3_fit.py`; NOMAD project xIocFzVpS36t0x4NHSDZtg): twinned 60 : 40 film with a fold
+under the beam. The places of the maxima on the rods show that the true beam tilts are 19 % (x) and 4 % (y) larger than recorded;
+the dashboard now corrects this by itself. With **bulk structure factors held fixed**, smooth maps lower R from 50 % to 34 %, the same
+for tilts that were not fitted:
+
+![Bi2Se3: measured, flat film, maps](docs/bi2se3_maps_fit.png)
+
+![Bi2Se3: maps](docs/bi2se3_maps.png)
+
+The film is bent inside the beam by about 20 mrad (rms) about one axis, and its mean orientation drifts by about ± 5–10 mrad. These
+maps hardly depend on the structure factors used. The thickness increases towards the lower right in all fits, but its
+absolute value does not follow from the fit (mean 32–70 Å), because thinner films with larger U_g fit as well.
+The structure factors are **not determined**: zero phases reach R = 21 %, the known structure 23 %, with different U_g.
 
 ![Bi2Se3: rods](docs/rods.png)
 

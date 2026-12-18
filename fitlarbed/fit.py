@@ -34,6 +34,10 @@ class FitOptions:
     refine_tilt_map: bool = False     # 2 x 2 map of the tilts (rotation, scales, shear)
     frame_tilt: float = 0.0           # > 0: tilt of every frame refined, prior sigma in mrad
     seed: int = 0
+    background: bool = False          # a constant added to every reflection (diffuse and multiply scattered intensity
+                                      # inside the aperture), fitted, relative to the largest intensity
+    field_smooth: float = 1.0         # penalty of the curvature of the maps (model option field), in units of the
+                                      # data misfit for a kink of 10 mrad, or 1 in ln(share), per control point
     robust: float = 0.0               # > 0: Geman-McClure limit in units of sigma
     refine_convergence: bool = False  # semi-angle of the illumination (model option convergence > 0 is the start)
     kinematic_weight: float = 0.0     # fraction of the epochs in which weakly dynamical intensities weigh more
@@ -167,6 +171,7 @@ class Fit:
         w = use / (sg ** 2 + (fopt.rel_error * I) ** 2 + fopt.floor ** 2)
         f = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=dev)
         self.I, self.w, self.use, self.n_obs = f(I), f(w), use, int(use.sum())
+        self.log_bg = torch.nn.Parameter(torch.full((len(m.hkl),), -7.0, device=dev), requires_grad=fopt.background)
         self.kin = None
         if fopt.kinematic_weight > 0:
             c2 = second_order(m, self.mean_thickness())
@@ -212,6 +217,11 @@ class Fit:
               dict(params=[p for p in (m.kappa, m.offset) if p.requires_grad], lr=o.lr_geometry),
               dict(params=[p for p in (m.dtilt,) if p.requires_grad], lr=o.lr_geometry),
               dict(params=[p for p in (m.twin_logit,) if p.requires_grad], lr=o.lr_geometry * 5),
+              dict(params=[p for p in (self.log_bg,) if p.requires_grad], lr=0.1),
+              dict(params=[p for p in (m.bend,) if p.requires_grad], lr=o.lr_geometry * 5),
+              dict(params=[p for p in (m.field_bend,) if p.requires_grad], lr=o.lr_geometry * 5),
+              dict(params=[p for p in (m.field_tilt,) if p.requires_grad], lr=o.lr_geometry * 10),
+              dict(params=[p for p in (m.field_thick, m.field_twin) if p.requires_grad], lr=o.lr_geometry * 2),
               dict(params=[p for p in (m.log_conv,) if p.requires_grad], lr=o.lr_geometry * 2),
               dict(params=[p for p in (m.tmap,) if p.requires_grad], lr=o.lr_geometry * 0.1)]
         self.opt = torch.optim.Adam([g for g in gr if g["params"]])
@@ -220,6 +230,8 @@ class Fit:
     def _misfit(self, p, sums):
         """Sum of weighted squares of the patterns p with the current scale."""
         Im, Io, w = self.model.intensities(p), self.I[p], self.w[p]
+        if self.o.background:
+            Io = Io - torch.exp(self.log_bg)[None]
         if self.kin is not None:
             b = min(1.0, self.epoch / max(self.o.kinematic_weight * self.o.epochs, 1e-9))     # slides to uniform
             w = w * ((1 - b) * self.kin[p] + b)
@@ -235,7 +247,7 @@ class Fit:
             d2 = d2 / (1 + d2 / self.o.robust ** 2)
         with torch.no_grad():
             sums[2] += float(((Io - s * Im).abs() * (w > 0)).sum())
-            sums[3] += float((Io * (w > 0)).sum())
+            sums[3] += float((self.I[p] * (w > 0)).sum())
         return d2.sum()
 
     def step_epoch(self, rng):
@@ -250,6 +262,7 @@ class Fit:
         for a in range(0, P, size):
             b = order[a:a + size]
             self.opt.zero_grad()
+            self.model.bend_shift = float(rng.uniform(-.5, .5)) if len(self.model.opt.bend) else 0.0
             for c in range(0, len(b), self.model.opt.chunk):
                 q = np.sort(b[c:c + self.model.opt.chunk]) if o.batch else b[c:c + self.model.opt.chunk]
                 L = self._misfit(q, sums) / self.n_obs * (P / len(b))
@@ -259,7 +272,10 @@ class Fit:
                 (o.prior * (self.model.x ** 2).sum(1).mean()).backward()
             if o.frame_tilt > 0:
                 (((self.model.dtilt / o.frame_tilt) ** 2).sum() / self.n_obs).backward()
+            if self.model.opt.field:
+                (o.field_smooth * self._roughness()).backward()
             self.opt.step()
+        self.model.bend_shift = 0.0
         if o.scale == "global":
             self.s = sums[0] / max(sums[1], 1e-20)
         self.epoch += 1
@@ -267,7 +283,16 @@ class Fit:
                              *self.model.offset.detach().cpu().tolist(), float(self.model.kappa.detach())])
         return total
 
+    def _roughness(self):
+        m, r = self.model, 0.0
+        for f, unit in ((m.field_tilt, 10.0), (m.field_thick, 1.0), (m.field_twin, 1.0), (m.field_bend, 10.0)):
+            if f.requires_grad:
+                r = r + ((m.f_D @ f / unit) ** 2).sum() + 1e-2 * ((f / (3 * unit)) ** 2).sum()
+        return r / len(m.f_B.T) * 1e-1
+
     def mean_thickness(self):
+        if "thickness" in self.model.opt.field:
+            return float(self.model.local()["thickness"].mean())
         with torch.no_grad():
             t, w = self.model.thicknesses()
             return float((t * w).sum())
@@ -298,12 +323,13 @@ class Fit:
     # ------------------------------------------------------------------ results
     def on_data(self):
         """Fitted intensities in the layout and on the scale of the data (patterns, reflections); NaN: not modelled."""
-        Im, w, Io = self.model.simulate(), self.w.cpu().numpy(), self.I_np
+        bg = np.exp(self.log_bg.detach().cpu().numpy())[None] if self.o.background else 0.0
+        Im, w, Io = self.model.simulate(), self.w.cpu().numpy(), self.I_np - bg
         s = ((w * Io * Im).sum(1) / np.maximum((w * Im * Im).sum(1), 1e-20))[:, None] if self.o.scale == "pattern" else \
             (self.s or 1.0)
         M = np.full(self.inten.I.shape, np.nan)
         j = np.flatnonzero(self.col >= 0)
-        M[:, self.col[j]] = (Im * s * self.norm)[:, j]
+        M[:, self.col[j]] = ((Im * s + bg) * self.norm)[:, j]
         return M
 
     def result(self):
@@ -319,8 +345,10 @@ class Fit:
                     thickness_nodes=th[0].cpu().numpy(), thickness_shares=th[1].cpu().numpy(),
                     spread=float(torch.exp(m.log_spread.detach())) if m.opt.thickness_points > 1 else 0.0,
                     offset=m.offset.detach().cpu().numpy(), dtilt=m.dtilt.detach().cpu().numpy(), tmap=m.tmap.detach().cpu().numpy(),
+                    **({"local_" + k: v for k, v in m.local().items()} if m.opt.field else {}),
                     convergence=float(torch.exp(m.log_conv.detach())) if m.opt.convergence > 0 else 0.0,
-                    twin_shares=m.shares().detach().cpu().numpy(), kappa=float(m.kappa.detach()), scale=float(self.s or 0) * self.norm, n_obs=self.n_obs)
+                    background=np.exp(self.log_bg.detach().cpu().numpy()) * self.norm if self.o.background else 0.0,
+                    bend=m.bend.detach().cpu().numpy(), twin_shares=m.shares().detach().cpu().numpy(), kappa=float(m.kappa.detach()), scale=float(self.s or 0) * self.norm, n_obs=self.n_obs)
 
     def save(self, path):
         r = self.result()
@@ -330,6 +358,7 @@ class Fit:
                     crystal=self.frame.crystal.to_dict(), zone=list(map(float, self.frame.zone)),
                     gx=list(map(float, self.frame.gx)), frame=self.frame.to_dict(), norm=self.norm, s=self.s)
         st = {"p_" + k: v.detach().cpu().numpy() for k, v in self.model.named_parameters()}
+        st["p_log_bg"] = self.log_bg.detach().cpu().numpy()
         tmp = str(path) + ".part.npz"
         np.savez_compressed(tmp, meta=json.dumps(meta), **r, **st)
         os.replace(tmp, path)
@@ -343,6 +372,8 @@ class Fit:
             raise ValueError("the checkpoint belongs to another set of reflections")
         for k, v in self.model.named_parameters():
             v.data = torch.as_tensor(z["p_" + k], dtype=v.dtype, device=v.device).reshape(v.shape)
+        if "p_log_bg" in z:
+            self.log_bg.data = torch.as_tensor(z["p_log_bg"], dtype=self.log_bg.dtype, device=self.log_bg.device)
         self.epoch, self.s, self.history = meta["epoch"], meta["s"], z["history"].tolist()
         if os.path.exists(str(path) + ".opt"):
             self.opt.load_state_dict(torch.load(str(path) + ".opt", map_location=self.model.dev, weights_only=True))

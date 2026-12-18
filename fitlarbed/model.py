@@ -153,6 +153,13 @@ class ModelOptions:
     rods: bool = False               # reflections with the same transverse vector are one diffracted beam
     twins: tuple = ()                # further domains side by side: 3 x 3 matrices T, reflection h of the main domain
                                      # coincides with h T of the twin; their shares of the area are fitted
+    bend: tuple = ()                 # film bent about one axis inside the beam: start value (x, y) in mrad of the rms
+                                     # spread of its orientation, as a vector along the spread; () = flat
+    bend_nodes: int = 7
+    field: tuple = ()                # quantities that vary smoothly with the beam tilt, because the beam moves over the
+                                     # specimen while it is tilted: "tilt" (of the crystal), "thickness", "twins", "bend"
+    field_step: float = 30.0         # distance of the control points of these maps (mrad)
+    field_range: float = 0.0         # they cover |tilt| <= field_range (mrad); 0: from the data
     convergence: float = 0.0         # semi-angle of the illumination cone in mrad (start value if it is refined)
 
 
@@ -207,9 +214,82 @@ class LarbedModel(torch.nn.Module):
         self.register_buffer("t_mid", self.t_tilts.mean(0))  # (about the centre of the scan)
         self.log_conv = torch.nn.Parameter(f(np.log(max(opt.convergence, 1e-3))), requires_grad=False)
         self.normal = f(getattr(frame, "normal", (0, 0, 1.0)))
+        self._fields()
         self.per_thickness = False                            # True: intensities of every thickness node
         self._rods()
         self._partners()
+
+    def _fields(self):
+        """Maps over the beam tilt: bicubic B-splines on a square grid of control points.  B: (patterns, points)."""
+        o = self.opt
+        unknown = set(o.field) - {"tilt", "thickness", "twins", "bend"}
+        if unknown:
+            raise ValueError(f"unknown field {unknown}")
+        r, h = o.field_range or float(np.abs(self.tilts).max()), o.field_step
+        n = int(np.ceil(r / h)) + 1
+        c = np.arange(-n, n + 1) * h
+
+        def spline(x):
+            x = np.abs(x)
+            return np.where(x < 1, 2 / 3 - x ** 2 + x ** 3 / 2, np.where(x < 2, (2 - x) ** 3 / 6, 0))
+        bx, by = (spline((self.tilts[:, i, None] - c) / h) for i in (0, 1))
+        B = (bx[:, :, None] * by[:, None, :]).reshape(len(self.tilts), -1)
+        y, x = np.meshgrid(c, c)
+        keep = np.hypot(x, y).ravel() <= r + 2 * h
+        self.field_points = np.c_[x.ravel(), y.ravel()][keep]
+        m = int(keep.sum())
+        look = {tuple(v): i for i, v in enumerate(np.round(self.field_points / h).astype(int).tolist())}
+        D = []                                                     # second differences, for the smoothness penalty
+        for (a, b), i in look.items():
+            for d in ((1, 0), (0, 1), (1, 1), (1, -1)):
+                j, k = look.get((a + d[0], b + d[1])), look.get((a - d[0], b - d[1]))
+                if j is not None and k is not None:
+                    v = np.zeros(m)
+                    v[[i, j, k]] = -2, 1, 1
+                    D.append(v)
+        f = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=self.dev)
+        self.f_B, self.f_D = f(B[:, keep]), f(np.array(D))
+        z = lambda k, name: torch.nn.Parameter(torch.zeros(m, k, device=self.dev), requires_grad=name in o.field)
+        self.field_tilt = z(2, "tilt")                              # mrad
+        self.field_thick = z(2 if self.t_nodes is not None else 1, "thickness")
+        self.field_twin = z(len(self.D), "twins")
+        self.field_bend = z(2, "bend")                              # mrad
+        self.bend = torch.nn.Parameter(f(o.bend if len(o.bend) else (0.0, 0.0)), requires_grad=len(o.bend) == 2)
+        self.bend_shift = 0.0                                       # moves the nodes during a fit (fraction of a step)
+        if self.t_nodes is not None:
+            t = self.t_nodes
+            q = (t - t.mean()) / t.std()
+            self.t_shape = torch.stack([q, q ** 2 - (q ** 2).mean()])
+
+    def local(self, patterns=None):
+        """What the fields say for each pattern: dict(tilt: deviation from the mean orientation in mrad (n, 2),
+        thickness: mean in Angstrom, twins: shares (n, domains))."""
+        p = torch.arange(len(self.tilts), device=self.dev) if patterns is None else torch.as_tensor(patterns)
+        with torch.no_grad():
+            t, w, sc = self._thick(p)
+            return dict(tilt=(self.f_B[p] @ self.field_tilt).cpu().numpy(),
+                        thickness=((t[:, None] * sc[None] * w).sum(0)).cpu().numpy(),
+                        twins=self._shares(p).cpu().numpy(), bend=self._bend(p).cpu().numpy())
+
+    def _bend(self, p):
+        b = self.bend[None].expand(len(p), -1)
+        return b + self.f_B[p] @ self.field_bend if "bend" in self.opt.field else b
+
+    def _thick(self, p):
+        """Thicknesses (T), shares for every pattern (T, B), factor of the thickness for every pattern (B)."""
+        t, w = self.thicknesses()
+        one = torch.ones(len(p), device=self.dev)
+        if "thickness" not in self.opt.field:
+            return t, w[:, None].expand(-1, len(p)), one
+        f = self.f_B[p] @ self.field_thick
+        if self.t_nodes is None:
+            return t, w[:, None].expand(-1, len(p)), torch.exp(f[:, 0])
+        # histogram shifted and narrowed by a factor exp(a q + b q^2)
+        return t, torch.softmax(self.log_w[:, None] + self.t_shape.T @ f.T, 0), one
+
+    def _shares(self, p):
+        x = self.twin_logit[None].expand(len(p), -1)
+        return torch.softmax(x + self.f_B[p] @ self.field_twin if "twins" in self.opt.field else x, 1)
 
     def _domains(self):
         """Complete the reflections so that every one has its partner in the twins; shares of the domains."""
@@ -341,6 +421,8 @@ class LarbedModel(torch.nn.Module):
     def directions(self, p, shift=None, dom=0):
         t = self.t_tilts[p]
         t = t + (t - self.t_mid) @ self.tmap.T + self.offset + self.dtilt[p]
+        if "tilt" in self.opt.field:
+            t = t + self.f_B[p] @ self.field_tilt
         if shift is not None:
             t = t + shift
         k = torch.cat([torch.tan(t * 1e-3), torch.ones(len(t), 1, device=self.dev)], 1)
@@ -352,22 +434,33 @@ class LarbedModel(torch.nn.Module):
         opt.rods every reflection of a rod gets the intensity of the whole spot."""
         if len(self.D) == 1:
             return self._cone(patterns, 0)
-        w = self.shares()
+        w = self._shares(torch.as_tensor(np.asarray(patterns), device=self.dev))
         out = 0
         for d in range(len(self.D)):
             I = self._cone(patterns, d)
             I = torch.cat([I, torch.zeros_like(I[..., :1])], -1)[..., self.t_perm[d]]
-            out = out + (w[d] * I if not self.per_thickness else I[None] * torch.eye(len(self.D), device=self.dev)
+            out = out + (w[:, d, None] * I if not self.per_thickness else I[None] * torch.eye(len(self.D), device=self.dev)
                          [d][:, None, None, None])
         return out.reshape(-1, *out.shape[2:]) if self.per_thickness else out
 
     def _cone(self, patterns, dom):
+        if not len(self.opt.bend):
+            return self._cone1(patterns, dom, 0.0)
+        n = self.opt.bend_nodes                                  # incoherent sum over the orientations in the beam
+        h = 4.4 / (n - 1)
+        x = (np.arange(n) - (n - 1) / 2 + self.bend_shift) * h
+        w = np.exp(-x ** 2 / 2)
+        w /= w.sum()
+        b = self._bend(torch.as_tensor(np.asarray(patterns), device=self.dev))
+        return sum(float(c) * self._cone1(patterns, dom, float(a) * b) for a, c in zip(x, w))
+
+    def _cone1(self, patterns, dom, shift):
         if self.opt.convergence <= 0:
-            return self._parallel(patterns, None, dom)
+            return self._parallel(patterns, shift, dom)
         # illumination cone: four directions with the variance of a disc of this radius (exact to third order)
         r = torch.exp(self.log_conv) / np.sqrt(2)
         e = torch.tensor([[1., 0.], [0., 1.], [-1., 0.], [0., -1.]], device=self.dev)
-        return sum(self._parallel(patterns, r * d, dom) for d in e) / 4
+        return sum(self._parallel(patterns, r * d + shift, dom) for d in e) / 4
 
     def _parallel(self, patterns, shift=None, dom=0):
         o, dev = self.opt, self.dev
@@ -409,8 +502,9 @@ class LarbedModel(torch.nn.Module):
                     B2 = torch.bmm(Us / self._gap(aW[:, None, :] - aS[:, :, None]), Uw)
                     A = A - 0.5 * (B1 + B2)
         kn = self.K * (k @ (self.normal @ self.t_D[dom]))
-        t, wt = self.thicknesses()
-        psi = evolve(A, np.pi / kn, t)                                         # (T, B, n)
+        t, wt, sc = self._thick(torch.as_tensor(p, device=dev))
+        psi = evolve(A, np.pi * sc / kn, t)                                    # (T, B, n)
+        t = t[:, None] * sc[None]                                              # (T, B)
         if o.rods:
             return self._rod_sum(psi, S, W, A, aS, aW if W.shape[1] else None, Uw if W.shape[1] else None, t, wt, kn)
         I = torch.zeros(len(p), len(self.hkl) + 1, dtype=torch.float32, device=dev)
@@ -421,18 +515,18 @@ class LarbedModel(torch.nn.Module):
                 J = J.scatter_add(2, torch.where(W >= 0, W, len(self.hkl))[None].expand(len(t), -1, -1),
                                   self._weak(psi, Uw, aW, aS, t, kn).abs() ** 2)
             return J[:, :, :-1]
-        Is = ((psi.real ** 2 + psi.imag ** 2) * wt[:, None, None]).sum(0)
+        Is = ((psi.real ** 2 + psi.imag ** 2) * wt[:, :, None]).sum(0)
         I = I.scatter_add(1, torch.where(S >= 0, S, len(self.hkl)), Is)
         if W.shape[1]:
             pw = self._weak(psi, Uw, aW, aS, t, kn)
-            Iw = ((pw.real ** 2 + pw.imag ** 2) * wt[:, None, None]).sum(0)
+            Iw = ((pw.real ** 2 + pw.imag ** 2) * wt[:, :, None]).sum(0)
             I = I.scatter_add(1, torch.where(W >= 0, W, len(self.hkl)), Iw)
         return I[:, :-1]
 
     def _weak(self, psi, Uw, aW, aS, t, kn):
         """Amplitudes of the weak beams at the exit surface, (thicknesses, patterns, weak beams)."""
         M = -Uw / self._gap(aW[:, :, None] - aS[:, None, :])
-        ph = torch.exp(1j * np.pi * t[:, None, None] * (aW / kn[:, None])[None])
+        ph = torch.exp(1j * np.pi * t[:, :, None] * (aW / kn[:, None])[None])
         return torch.einsum("bws,tbs->tbw", M, psi) - ph * M[:, :, 0][None]
 
     def _rod_sum(self, psi, S, W, A, aS, aW, Uw, t, wt, kn):
@@ -440,7 +534,7 @@ class LarbedModel(torch.nn.Module):
         sums = torch.zeros(T, B, n + 1, dtype=psi.dtype, device=self.dev)
 
         def add(sums, amp, J):
-            ph = torch.exp(2j * np.pi * t[:, None, None] * self.gn[J.clamp_min(0)][None])
+            ph = torch.exp(2j * np.pi * t[:, :, None] * self.gn[J.clamp_min(0)][None])
             idx = torch.where(J >= 0, self.t_rod[J.clamp_min(0)], n)
             return sums.scatter_add(2, idx[None].expand(T, -1, -1), amp * ph)
         sums = add(sums, psi, S)
@@ -449,7 +543,7 @@ class LarbedModel(torch.nn.Module):
         I = sums.real ** 2 + sums.imag ** 2
         if self.per_thickness:
             return I[:, :, self.t_rod]
-        return (I * wt[:, None, None]).sum(0)[:, self.t_rod]
+        return (I * wt[:, :, None]).sum(0)[:, self.t_rod]
 
     def _gap(self, d):
         """Energy denominators, kept away from zero (a weak beam is far from the Ewald sphere, a strong one may not

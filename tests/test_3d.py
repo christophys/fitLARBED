@@ -205,3 +205,58 @@ def test_nexus_round_trip(tmp_path):
         while "default" in g.attrs:
             g = g[g.attrs["default"]]
         assert g.attrs["signal"] == "data" and np.allclose(g["data"][()], P.sum(0))
+
+
+def _film_data(F, t, field, **par):
+    """Intensities of a film whose quantities vary over the scan; par: functions of the tilts for the model's maps."""
+    o = dict(energy_eV=1.2e5, gmax=.8, s_strong=.03, s_weak=0.0, laue=True, rods=True, centro=True, absorption="none",
+             field_step=60.0, field_range=90.0)
+    m = LarbedModel(F, t, ModelOptions(**o, field=field, bend=par.get("bend", ())), thickness=60.0)
+    X = F.crystal
+    m.x.data = torch.as_tensor(np.c_[(X.ug(m.uhkl, 1.2e5) / m.env).real, 0 * m.env], dtype=torch.float32)
+    for k in ("field_tilt", "field_thick"):
+        if k in par:
+            getattr(m, k).data = torch.as_tensor(par[k](m.field_points), dtype=torch.float32)
+    I = m.simulate()
+    first = np.unique(m.rod, return_index=True)[1]
+    q = Intensities(m.hkl[first], t, I[:, first], np.full((len(t), len(first)), 1e-5), np.ones((len(t), len(first)), bool),
+                    meta=dict(energy_eV=1.2e5))
+    return m, q, o
+
+
+def test_fit_finds_maps_of_tilt_and_thickness():
+    F, t = film_frame(), disc(8, 10.0)
+    m, q, o = _film_data(F, t, ("tilt", "thickness"), field_tilt=lambda c: np.c_[8 * np.sin(c[:, 0] / 60), 0 * c[:, 0]],
+                         field_thick=lambda c: .2 * np.sin(c[:, 1:] / 60))
+    f = Fit(F, q, ModelOptions(**o, field=("tilt", "thickness")), FitOptions(
+        start="structure", epochs=60, lr=0.0, lr_geometry=.05, refine_offset=False, field_smooth=.01), 60.0).run()
+    a, b = m.local(), f.model.local()
+    assert np.abs(a["tilt"]).max() > 5 and np.sqrt(np.mean((a["tilt"] - b["tilt"]) ** 2)) < 1.0
+    assert np.std(a["thickness"]) > 3 and np.sqrt(np.mean((a["thickness"] - b["thickness"]) ** 2)) < 1.5
+    flat = Fit(F, q, ModelOptions(**o), FitOptions(start="structure", epochs=40, lr=0.0, lr_geometry=.05), 60.0).run()
+    assert f.history[-1][1] < .3 * flat.history[-1][1]
+
+
+def test_bend_is_an_average_over_orientations():
+    F, t = film_frame(), np.array([[5.0, 3.0], [-20.0, 11.0]])
+    b = np.array([12.0, -4.0])
+    _, q, o = _film_data(F, t, (), bend=tuple(b))
+    x = np.linspace(-2.2, 2.2, 41)
+    w = np.exp(-x ** 2 / 2)
+    _, r, _ = _film_data(F, np.concatenate([t + a * b for a in x]), ())
+    look = {tuple(h): i for i, h in enumerate(r.hkl)}
+    for j, h in enumerate(q.hkl):
+        if tuple(h) in look and np.linalg.norm(F.g(h)) < .5:
+            ref = np.average(r.I[:, look[tuple(h)]].reshape(41, 2), axis=0, weights=w)
+            assert np.allclose(q.I[:, j], ref, atol=.12 * q.I[:, 1:].max())
+
+
+def test_film_geometry_from_rods():
+    """A wrong scale of the recorded tilts (12 %) is found from the places of the maxima alone."""
+    from fitlarbed.pipeline3d import refine_film
+    F, t = film_frame(), disc(12, 8.0)
+    _, q, _ = _film_data(F, t, ())
+    S = np.array([[1.12, -.03], [.03, 1.10]])
+    bad = Intensities(q.hkl, t @ np.linalg.inv(S).T, q.I, q.sigma, q.valid, meta=q.meta)
+    r = refine_film(bad, F, 1.2e5, g_range=(.1, .8))
+    assert np.sqrt(np.mean((r["tilts"] - t) ** 2)) < 2.5

@@ -173,6 +173,37 @@ def figure3d(st, q, frame, n=15000):
     return f
 
 
+def local_figure(tilts, r):
+    """Maps of the local crystal tilt, thickness, twin share and bending over the beam tilt (result of a fit)."""
+    from matplotlib.figure import Figure
+    d = r["local_tilt"] - np.median(r["local_tilt"], 0)
+    P = []
+    if np.ptp(d) > 1e-6:
+        m = max(2.0, float(np.percentile(np.abs(d), 98)))
+        P += [(d[:, 0], "crystal tilt x (mrad)", "RdBu", (-m, m)), (d[:, 1], "crystal tilt y (mrad)", "RdBu", (-m, m))]
+    if np.ptp(r["local_thickness"]) > 1e-6:
+        P.append((r["local_thickness"], "mean thickness (Å)", "viridis", None))
+    if r["local_twins"].shape[1] > 1 and np.ptp(r["local_twins"]) > 1e-6:
+        P.append((r["local_twins"][:, 0], "share of the main twin", "PuOr", (0, 1)))
+    b = np.hypot(*r["local_bend"].T)
+    if b.max() > 1e-6:
+        P.append((b, "bending (mrad rms)", "magma", (0, float(b.max()))))
+    if not P:
+        return None
+    f = Figure(figsize=(14, 14 / len(P) * .85 + .3), layout="constrained")
+    for i, (a, (v, n, c, l)) in enumerate(zip(np.atleast_1d(f.subplots(1, len(P))), P)):
+        im = a.scatter(*tilts.T, c=v, s=max(4, 90000 / len(tilts) / len(P) ** 1.6), marker="s", lw=0, cmap=c,
+                       vmin=l[0] if l else None, vmax=l[1] if l else None)
+        if "bending" in n:
+            k = slice(None, None, max(1, len(tilts) // 60))
+            a.quiver(*tilts[k].T, *r["local_bend"][k].T, color="#59d0ff", headaxislength=0, headlength=0, headwidth=1,
+                     pivot="mid")
+        f.colorbar(im, ax=a, shrink=.8)
+        a.set_title(n, fontsize=10)
+        a.set(xlabel="beam tilt x (mrad)", ylabel="beam tilt y (mrad)" if i == 0 else None, aspect="equal")
+    return f
+
+
 def shape_figure(r, directions, scale, fit=None):
     from matplotlib.figure import Figure
     from matplotlib.patches import Circle
@@ -631,6 +662,13 @@ class App:
         self.m_convfit = W.Checkbox(value=True, description="refine the convergence angle (if > 0)", indent=False)
         self.m_kin = _num(0.0, "kinematic weights until")
         self.m_twin = dd([("none", ""), ("180° about the normal", "-1 0 0; 0 -1 0; 0 0 1")], "", "twin domains")
+        cb = lambda text: W.Checkbox(value=False, description=text, indent=False, layout=W.Layout(width="190px"))
+        self.m_ftilt, self.m_fthick = cb("local crystal tilt"), cb("local thickness")
+        self.m_ftwin, self.m_fbend = cb("local twin share"), cb("local bending")
+        self.m_fstep = _num(25.0, "step of the maps (mrad)")
+        self.m_bend = _text("", "bent in the beam (mrad)", placeholder="flat; e.g. 15 -5")
+        self.m_bg = W.Checkbox(value=False, description="constant background per reflection", indent=False)
+        self.i_local = self._image()
         self.m_ft = _num(0.3, "tilt error/frame (mrad)")
         self.m_gdata = _num(0.0, "compare |g| ≤ (0: all)")
         self.s_fit, self.i_fit, self.i_cmp = W.HTML(), self._image(), self._image()
@@ -645,12 +683,17 @@ class App:
             W.HBox([W.VBox([self.m_gmax, self.m_cs, self.m_cw, self.m_method, self.m_abs, self.m_centro]),
                     W.VBox([self.m_start, self.m_t, self.m_nodes, self.m_scale, self.m_ft, self.m_gdata]),
                     W.VBox([self.m_epochs, self.m_lr, self.m_rel, self.m_floor, self.m_kin, self.m_conv, self.m_convfit]),
-                    W.VBox([self.m_s1, self.m_s2, self.m_twin])]),
+                    W.VBox([self.m_s1, self.m_s2, self.m_twin, self.m_fstep, self.m_bend, self.m_bg])]),
+            W.HBox([W.HTML("<b>Uneven specimen</b>: the beam moves over it during the scan &nbsp;"), self.m_ftilt,
+                    self.m_fthick, self.m_ftwin, self.m_fbend]),
+            W.HTML("<small>These quantities become smooth maps over the beam tilt (splines), fitted with the structure "
+                   "factors. <b>bent in the beam</b>: start value of the rms spread of the orientation inside the beam, as a "
+                   "vector (x y); the bending map needs it; seven times slower.</small>"),
             W.HTML("<small><b>kinematic weights</b>: share of the epochs (0 to 1) in which intensities with little multiple "
                    "scattering count more (1/C₂, after G. Kornilov); helps fits that start from random phases. While "
                    "the weights change, the misfit may rise; compare only its final values. "
                    "<b>convergence</b>: semi-angle of the illumination; 0 = parallel, otherwise four times slower.</small>"),
-            b, self.s_fit, self.i_fit, self.i_cmp])
+            b, self.s_fit, self.i_fit, self.i_local, self.i_cmp])
 
     def options(self):
         from .fit import FitOptions
@@ -659,7 +702,15 @@ class App:
             (self.data.energy_eV if self.data is not None else 2e5)
         m3 = self.inten.meta if self.inten is not None else {}
         three = bool(m3.get("frame")) or self.w_mode.value != "2d"
-        mo = ModelOptions(energy_eV=e, gmax=self.m_gmax.value, selection="excitation" if three else "coupling",
+        field = tuple(n for n, b in (("tilt", self.m_ftilt), ("thickness", self.m_fthick), ("twins", self.m_ftwin),
+                                     ("bend", self.m_fbend)) if b.value)
+        bend = tuple(_floats(self.m_bend.value, 2)) if self.m_bend.value.strip() else ()
+        if "bend" in field and not bend:
+            raise ValueError("local bending needs a start value for 'bent in the beam', e.g. 15 -5")
+        if "twins" in field and not self.m_twin.value:
+            raise ValueError("a map of the twin share needs twin domains")
+        mo = ModelOptions(field=field, field_step=self.m_fstep.value, bend=bend, energy_eV=e,
+                          gmax=self.m_gmax.value, selection="excitation" if three else "coupling",
                           s_strong=self.m_s1.value, s_weak=self.m_s2.value, laue=three,
                           rods=bool(m3.get("rods")) or self.w_mode.value == "film", convergence=self.m_conv.value,
                           twins=(_vectors(self.m_twin.value, 3),) if self.m_twin.value else (),
@@ -668,9 +719,9 @@ class App:
                           centro=self.m_centro.value, thickness_nodes=_floats(self.m_nodes.value))
         fo = FitOptions(epochs=self.m_epochs.value, lr=self.m_lr.value, scale=self.m_scale.value,
                         rel_error=self.m_rel.value, floor=self.m_floor.value, g_data=self.m_gdata.value,
-                        start=self.m_start.value, frame_tilt=self.m_ft.value, refine_tilt_map=True,
-                        refine_convergence=self.m_convfit.value and self.m_conv.value > 0,
-                        kinematic_weight=self.m_kin.value)
+                        start=self.m_start.value, frame_tilt=self.m_ft.value, refine_tilt_map="tilt" not in field,
+                        refine_offset="tilt" not in field, refine_convergence=self.m_convfit.value and self.m_conv.value > 0,
+                        kinematic_weight=self.m_kin.value, background=self.m_bg.value)
         return mo, fo
 
     def _fit_object(self):
@@ -717,6 +768,10 @@ class App:
                               f"thickness {f.history[-1][2] / 10:.1f} nm" + (
                                   f", convergence {r['meta']['convergence']:.2f} mrad" if f.model.opt.convergence else "")
                               + f"; correlation with the structure model {r['meta']['cc']:.3f}")
+        if f.model.opt.field:
+            g = local_figure(f.model.tilts, f.result())
+            if g is not None:
+                self._show(self.i_local, g)
         M = np.nan_to_num(f.on_data())
         self._maps(M, self.i_cmp)
 
