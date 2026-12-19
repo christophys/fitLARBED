@@ -138,7 +138,10 @@ class LayerModel(torch.nn.Module):
         H = H[np.linalg.norm(frame.g(H), axis=1) <= opt.gmax_u]
         H = H[cr.lattice_allowed(frame.crystal, H) & H.any(1)]
         ops = operations(frame.crystal) if opt.symmetry else [np.eye(3, dtype=int)]
+        if not opt.centro:                                     # complex U: rotations only; an inversion would tie U_g to U_-g
+            ops = [R for R in ops if np.linalg.det(R) > 0]
         idx, con, self.uhkl = equivalent(H, ops)
+        own = np.array([any((h @ R == -h).all() for R in ops) for h in self.uhkl])          # U_g = U_-g = U_g*: real
         self.H, self.t_idx, self.t_con, self.mult = H, ii(idx), ii(con), np.bincount(idx)
         look = {tuple(x): i for i, x in enumerate(self.dhk.tolist())}
         self.t_col = ii([look[(a, b)] for a, b, _ in H.tolist()])
@@ -158,6 +161,8 @@ class LayerModel(torch.nn.Module):
         self.env = np.maximum(envelope(frame.crystal, self.uhkl, opt.energy_eV), 1e-9)
         self.t_env = f(self.env)
         self.x = torch.nn.Parameter(torch.zeros(len(self.uhkl), 2, device=self.dev))
+        self.xa = torch.nn.Parameter(torch.zeros_like(self.x), requires_grad=opt.absorption == "free")
+        self.t_free = f(np.c_[np.ones(len(own)), np.zeros(len(own)) if opt.centro else ~own])  # real and imaginary parts
         self.kappa = torch.nn.Parameter(f(0.0), requires_grad=opt.absorption == "proportional")
         self.log_s = torch.nn.Parameter(torch.zeros(1, device=self.dev))
         self.D, self.t_nodes = [np.eye(3)], None
@@ -184,25 +189,29 @@ class LayerModel(torch.nn.Module):
             self.ends.setdefault(s, []).append(i)
 
     def potentials(self):
-        x = self.x * torch.tensor([1.0, 0.0 if self.opt.centro else 1.0], device=self.dev)
-        return torch.complex(x[:, 0], x[:, 1]) * self.t_env
+        """(V, V') of the unique reflections: elastic and absorptive potential.  The mean absorption V'_0 is left out: for a
+        film it only changes the shares of thin and thick stacks."""
+        x, a = self.x * self.t_free, self.xa * self.t_free
+        v = torch.complex(x[:, 0], x[:, 1]) * self.t_env
+        if self.opt.absorption == "proportional":
+            return v, self.kappa * v
+        return v, torch.complex(a[:, 0], a[:, 1]) * self.t_env if self.opt.absorption == "free" else None
 
     def u(self):
         with torch.no_grad():
-            return self.potentials().cpu().numpy()
+            return self.potentials()[0].cpu().numpy()
 
     def slices(self, v, sign=1):
-        """Transmission matrices of the slices of one layer (slices, beams, beams)."""
-        u = v[self.t_idx]
-        u = torch.where(self.t_con, u.conj(), u)
-        V = torch.zeros(len(self.dhk), self.opt.slices, dtype=C64, device=self.dev).index_add(0, self.t_col, u[:, None]
-                                                                                             * self.Z)
-        if sign < 0:
-            V = V[self.t_neg]
+        """Transmission matrices of the slices of one layer (slices, beams, beams); v: result of potentials()."""
+        def matrix(p):
+            u = p[self.t_idx]
+            u = torch.where(self.t_con, u.conj(), u)
+            V = torch.zeros(len(self.dhk), self.opt.slices, dtype=C64, device=self.dev).index_add(0, self.t_col, u[:, None]
+                                                                                                 * self.Z)
+            return (V[self.t_neg] if sign < 0 else V)[self.t_inv].permute(2, 0, 1)
         f = np.pi / self.K / self.cos * self.dz
-        M = V[self.t_inv].permute(2, 0, 1)
-        a = 1j * f * M
-        return torch.linalg.matrix_exp(a - f * self.kappa * M if self.opt.absorption == "proportional" else a)
+        a = 1j * f * matrix(v[0])
+        return torch.linalg.matrix_exp(a if v[1] is None else a - f * matrix(v[1]))
 
     def propagator(self, t):
         """Free propagation over one slice for beam tilts t (mrad), in double precision."""
@@ -523,9 +532,12 @@ class LayerFit(Fit):
         m, o = self.model, self.o
         m.x.requires_grad_(True)
         m.kappa.requires_grad_(m.opt.absorption == "proportional")
+        m.xa.requires_grad_(m.opt.absorption == "free")
         gr = [dict(params=[m.x], lr=1.5 * o.lr)] + self._groups(False)
         if m.opt.absorption == "proportional":
             gr.append(dict(params=[m.kappa], lr=o.lr_geometry))
+        elif m.opt.absorption == "free":
+            gr.append(dict(params=[m.xa], lr=.3 * o.lr))
         self.opt = torch.optim.Adam(gr)
         self.lr0 = [g["lr"] for g in self.opt.param_groups]
 
@@ -560,7 +572,7 @@ class LayerFit(Fit):
         for f, unit in ((m.field_tilt, 5.0), (m.field_thick, .3), (m.field_bend, 5.0)):
             if f.requires_grad:
                 r = r + ((m.f_D @ f / unit) ** 2).sum() / len(m.f_B.T) + 1e-3 * ((f / unit) ** 2).mean()
-        return .01 * self.o.field_smooth * r + 2 * self.o.prior * (m.x ** 2).sum(1).mean()
+        return .01 * self.o.field_smooth * r + 2 * self.o.prior * ((m.x ** 2).sum(1).mean() + 25 * (m.xa ** 2).sum(1).mean())
 
     def step_epoch(self, rng):
         o, n = self.o, max(1, self.o.epochs)
@@ -617,8 +629,10 @@ class LayerFit(Fit):
                                      (m.mult * abs(u) ** 2)[q].sum() * (m.mult * abs(self.ref) ** 2)[q].sum() + 1e-30))))
         with torch.no_grad():
             kap = float(m.kappa) if m.opt.absorption == "proportional" else 0.0
+            va = m.potentials()[1]
+            va = 0 * u if va is None else va.cpu().numpy()
             w_ = torch.softmax(m.log_w, 0).cpu().numpy()
-        return dict(u=full(u), u_aligned=full(u), u_absorptive=full(u) * kap, u_start=full(self.u_start),
+        return dict(u=full(u), u_aligned=full(u), u_absorptive=full(va), u_start=full(self.u_start),
                     u_model=full(self.ref), hkl=H[k], reached=rch[idx[k]], unique=idx[k], shells=rows, cc=cc,
                     history=np.array(self.history), thickness=self.mean_thickness(), stacks=np.array([stack_name(s) for s in
                                                                                                  m.stacks]),

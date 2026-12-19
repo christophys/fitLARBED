@@ -209,3 +209,31 @@ def test_layer_job_with_a_swarm(tmp_path):
     s = json.load(open(os.path.join(d, "report", "summary.json")))
     assert len(s["runs"]) == 3 and os.path.exists(os.path.join(d, "report", "stacks.csv"))
     assert sorted(os.listdir(os.path.join(d, "swarm"))) == ["p000.npz", "p001.npz"]       # not the known structure
+
+
+def test_complex_values_and_absorption():
+    """Complex U keep the potential real (the beam is conserved); absorption removes intensity; its size is found."""
+    F, t = frame(), tilts(80, 20.0)
+    s = [ly.Layer(F.crystal).perfect(6)]
+    u0 = None
+    for centro in (True, False):
+        m = ly.LayerModel(F, t, options(centro=centro), s)
+        u = F.crystal.ug(m.uhkl, E)
+        m.x.data = torch.as_tensor(np.c_[(u / m.env).real, (u / m.env).imag], dtype=torch.float32)
+        I = m.intensities(np.arange(len(t))).detach().numpy()
+        assert np.allclose(I.sum(1), 1, atol=1e-4)
+        assert u0 is None or np.allclose(I, u0, atol=1e-5)                       # the same crystal either way
+        u0 = I
+        if not centro:
+            m.x.data += .2 * torch.randn_like(m.x)
+            assert np.allclose(m.intensities(np.arange(len(t))).detach().sum(1).numpy(), 1, atol=1e-4)
+    a = ly.LayerModel(F, t, options(absorption="proportional"), s)
+    a.x.data[:, 0] = torch.as_tensor(F.crystal.ug(a.uhkl, E).real / a.env, dtype=torch.float32)
+    a.kappa.data += .1
+    with torch.no_grad():
+        J = a.intensities(np.arange(len(t))).numpy()
+    q = Intensities(a.hkl, t, J, np.full(J.shape, 1e-5), np.ones(J.shape, bool), meta=dict(energy_eV=E, rods=True))
+    o = FitOptions(epochs=150, start="structure", rel_error=.02, floor=5e-4, lr_geometry=.02, lr=1e-9)
+    f = ly.LayerFit(F, q, options(absorption="proportional"), o, 57.0, stacks=s)
+    f.run()
+    assert abs(float(f.model.kappa.detach()) - .1) < .02

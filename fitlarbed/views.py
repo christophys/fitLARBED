@@ -58,6 +58,20 @@ def beams_at(frame, opt, tilts, inten=None, hkl=None, depth=None):
     return dict(hkl=h, g=g, s=s, role=role, limits=lim, strength=r, tilts=tilts)
 
 
+def shortest_direction(frame, opt):
+    """Direction (degrees, -90 ... 90) of the shortest reflections in the pattern: a cut along it meets many of them."""
+    nf = frame.normal if opt.rods else np.array([0, 0, 1.0])
+    g = frame.g(lattice_points(frame, opt.gmax, .4 * opt.gmax if opt.rods else .02))
+    p = (g - np.multiply.outer(g @ nf / nf[2], nf))[:, :2]
+    m = np.hypot(*p.T)
+    if not (m > .02).any():
+        return 0.0
+    p, m = p[m > .02], m[m > .02]
+    p = p[m < m.min() + 1e-3]
+    p = p[np.lexsort((-p[:, 1].round(4), -p[:, 0].round(4)))[0]]
+    return float((np.degrees(np.arctan2(p[1], p[0])) + 90) % 180 - 90)
+
+
 def ewald_figure(frame, opt, scan, shown=None, inten=None, azimuth=None, slab=None):
     """scan: all beam tilts (mrad); shown: index of one pattern, None: the whole scan.  azimuth: direction in the pattern
     (degrees from the x axis) of the vertical cut seen from the side; None: along the shortest reflections."""
@@ -69,12 +83,7 @@ def ewald_figure(frame, opt, scan, shown=None, inten=None, azimuth=None, slab=No
     nf = frame.normal if opt.rods else np.array([0, 0, 1.0])     # members of a rod count as one place in the pattern
     foot = lambda g: g - np.multiply.outer(g @ nf / nf[2], nf)
     if azimuth is None:
-        p = foot(frame.g(lattice_points(frame, opt.gmax, .4 * opt.gmax if opt.rods else .02)))[:, :2]
-        p = p[np.hypot(*p.T) > .02] if (np.hypot(*p.T) > .02).any() else np.array([[1.0, 0.0]])
-        m = np.hypot(*p.T)
-        p = p[m < m.min() + 1e-3]
-        p = p[np.lexsort((-p[:, 1].round(4), -p[:, 0].round(4)))[0]]
-        azimuth = float(np.degrees(np.arctan2(p[1], p[0])))
+        azimuth = shortest_direction(frame, opt)
     u = np.array([np.cos(np.radians(azimuth)), np.sin(np.radians(azimuth))])
     v = np.array([-u[1], u[0]])
     G = 1.12 * opt.gmax

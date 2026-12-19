@@ -68,7 +68,7 @@ class Variants:
         self.hkl, self.centro, self.e = np.asarray(model.uhkl), model.opt.centro, model.env
         S = [np.ones(len(self.hkl))]
         layers = hasattr(model, "t_idx")
-        if self.centro:
+        if self.centro or layers:
             for m in itertools.product((0, 1), repeat=3):
                 h = (model.H if layers else self.hkl) @ np.array(m) % 2
                 if layers:                                                       # equivalent reflections have to stay equal
@@ -88,7 +88,8 @@ class Variants:
         """The variants that have to be tried, u itself first."""
         if self.centro:
             return [g * s * u for s in (self.origins if self.layers else self.origins[:1]) for g in (1, -1)]
-        return [u, np.conj(u), -u, -np.conj(u)]
+        S = self.origins if self.layers else self.origins[:1]
+        return [s * v for s in S for v in (u, np.conj(u), -u, -np.conj(u))]
 
     def align(self, u, ref):
         """The variant of u (origin and all) that is closest to ref."""
@@ -96,6 +97,8 @@ class Variants:
         if self.centro:
             c = [g * s * u for s in self.origins for g in (1, -1)]
             return max(c, key=lambda v: float((v * np.conj(ref) / e ** 2).real.sum()))
+        if self.layers:
+            return max(self.near(u), key=lambda v: float((v * np.conj(ref) / e ** 2).real.sum()))
         from .fit import align_origin
         c = [align_origin(v / e, ref / e, self.hkl, None) for v in self.near(u)]
         return max(c, key=lambda q: q[1])[0] * e

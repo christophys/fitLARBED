@@ -30,7 +30,8 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-NOMAD_URLS = {"production": "https://nomad-lab.eu/prod/v1/api/v1",
+NOMAD_URLS = {"hu": "https://nomad.physik.hu-berlin.de/backend/api/v1",                 # default of the dashboard
+              "production": "https://nomad-lab.eu/prod/v1/api/v1",
               "test": "https://nomad-lab.eu/prod/v1/test/api/v1"}
 
 
@@ -85,6 +86,24 @@ class NomadClient:
     # ------------------------------------------------------------------ reading
     def me(self):
         return self._req("GET", "/users/me")
+
+    def owner(self, upload_id):
+        """dict(username, name, email, me) of the main author of an upload.  NOMAD shows the e-mail address only of the
+        user who is logged in; it is "" for others."""
+        d = self._req("GET", f"/uploads/{self._qp(upload_id)}").get("data") or {}
+        uid = d.get("main_author")
+        if not uid:
+            raise NomadError("the owner of the upload is not known")
+        me = {}
+        if self.token:
+            try:
+                me = self.me()
+            except NomadError:                                         # token without the right to read users
+                pass
+        u = me if me.get("user_id") == uid else self._req("GET", f"/users/{self._qp(uid)}") or {}
+        name = u.get("name") or " ".join(x for x in (u.get("first_name"), u.get("last_name")) if x)
+        return dict(username=u.get("username") or "", name=name, email=(u.get("email") or "") if u is me else "",
+                    me=u is me)
 
     def uploads(self, page_size=100):
         """[(upload_id, upload_name, published)] of the user (needs a token)."""

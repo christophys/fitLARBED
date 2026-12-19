@@ -23,7 +23,8 @@ from fitlarbed.search import run_many
 
 ap = argparse.ArgumentParser()
 ap.add_argument("data"), ap.add_argument("--starts", type=int, default=0), ap.add_argument("--swarm", action="store_true")
-ap.add_argument("--epochs", type=int, default=60), ap.add_argument("--first", type=int, default=0)
+ap.add_argument("--absorption", default="none", choices=["none", "proportional", "free"])
+ap.add_argument("--complex", action="store_true"), ap.add_argument("--epochs", type=int, default=60), ap.add_argument("--first", type=int, default=0)
 ap.add_argument("--stacking", default="faults", choices=["perfect", "faults", "any"]), ap.add_argument("--out", default=".")
 a = ap.parse_args()
 q = Intensities.load(a.data)
@@ -31,9 +32,9 @@ F = cr.Frame.from_dict(cr.bi2se3(), q.meta["frame"])
 hold = np.arange(len(q.tilts)) % 5 == 0
 part = lambda i: Intensities(q.hkl, q.tilts[i], q.I[i], q.sigma[i], q.valid[i], meta=q.meta)
 reach = float(np.abs(q.tilts).max())
-mo = ModelOptions(kind="layers", energy_eV=q.meta["energy_eV"], gmax=1.36, centro=True, absorption="none", stacking=a.stacking,
+mo = ModelOptions(kind="layers", energy_eV=q.meta["energy_eV"], gmax=1.36, centro=not a.complex, absorption=a.absorption, stacking=a.stacking,
                   field=("tilt", "thickness", "bend"), field_step=25.0, field_range=reach, bend=(15.0, 0.0))
-film = os.path.join(a.out, f"bi2se3_film_{a.stacking}.npz")
+film = os.path.join(a.out, f"bi2se3_film_{a.stacking}.npz")                     # shared by all starts and options
 
 
 def make(start, seed, data=part(~hold)):
@@ -64,9 +65,14 @@ def withheld_r(f):
 
 
 print("R of the withheld tilts: %.1f %%" % (100 * withheld_r(f)))
-name = os.path.join(a.out, "bi2se3_layers_" + ("swarm" if a.swarm else "random" if a.starts else "known"))
+name = os.path.join(a.out, "bi2se3_layers_" + ("swarm" if a.swarm else "random" if a.starts else "known") + (
+    "" if a.absorption == "none" else "_" + a.absorption) + "_complex" * a.complex)
 f.save(name + ".npz")
 r = f.result()
+for s in r["shells"]:
+    print("%.1f < |g| <= %.1f: deviation from the known U %.0f %% (%d independent)" % (s["lo"], s["hi"], 100 * s["R"], s["n"]))
+if a.absorption == "proportional":
+    print("absorptive / elastic potential: %.3f" % r["kappa"])
 for i in np.argsort(-r["stack_shares"])[:10]:
     print("%5.1f %%  %s" % (100 * r["stack_shares"][i], r["stacks"][i]))
 stack_figure(r).savefig(name + "_stacks.png", dpi=130)

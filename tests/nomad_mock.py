@@ -21,6 +21,7 @@ class MockNomad:
         self.published = set()
         self.requests = []
         self.bodies = []
+        self.owner = "u0"
         self.running, self.busy, self.status = {}, 1, "SUCCESS"      # every PUT is followed by a background process
         self.extra = {}      # (method, path) -> f(query, body) -> (code, obj): further endpoints for other tests
         mock = self
@@ -52,7 +53,10 @@ class MockNomad:
                     code, obj = mock.extra[key](q, self.rfile.read(n) if n else b"")
                     return self._send(code, obj)
                 if parts == ["users", "me"] and method == "GET":
-                    return self._send(200, {"user_id": "u0", "name": "Test User"})
+                    return self._send(200, {"user_id": "u0", "name": "Test User", "username": "tuser",
+                                             "email": "test.user@example.org"})
+                if len(parts) == 2 and parts[0] == "users" and method == "GET":          # others: no e-mail address
+                    return self._send(200, {"user_id": parts[1], "name": "Other Person", "username": "other"})
                 if parts == ["auth", "app_token"] and method == "GET":
                     return self._send(200, {"app_token": TOKEN})
                 if parts == ["uploads"] and method == "GET":
@@ -67,7 +71,8 @@ class MockNomad:
                 if len(parts) == 2 and parts[0] == "uploads" and method == "GET":
                     return self._send(200, {"upload_id": parts[1], "data": {
                         "upload_id": parts[1], "process_running": self._busy(parts[1]), "process_status": mock.status, "errors": [],
-                        "upload_name": mock.names.get(parts[1], "")}})
+                        "upload_name": mock.names.get(parts[1], ""),
+                        "main_author": mock.owner}})
                 if len(parts) >= 3 and parts[0] == "uploads":
                     uid, kind, path = parts[1], parts[2], "/".join(parts[3:]).strip("/")
                     if uid not in mock.uploads:

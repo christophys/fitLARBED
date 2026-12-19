@@ -235,6 +235,12 @@ def lattice_allowed(c, hkl, tol=1e-3):
     return ok
 
 
+def inversion_at_origin(c, tol=1e-3):
+    """True if the structure maps onto itself by x -> -x, so that all U_g are real."""
+    s = np.array(c.symbols)
+    return all(((s == s[i]) & (np.abs((c.frac + x + .5) % 1 - .5).max(1) < tol)).any() for i, x in enumerate(c.frac))
+
+
 def translations(c, tol=1e-3):
     """Non-lattice translations (fractional) that map the structure onto itself."""
     out = []

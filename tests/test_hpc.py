@@ -48,8 +48,9 @@ def click(app, text):
         w = stack.pop()
         if getattr(w, "description", "") == text and hasattr(w, "click"):
             w.click()
-            if app.task.thread:
-                app.task.thread.join(400)
+            for t in (app.task, app.task_hpc, app.task_res):
+                if t.thread:
+                    t.thread.join(400)
             return
         stack += list(getattr(w, "children", ()))
     raise AssertionError("no button " + text)

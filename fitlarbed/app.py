@@ -25,7 +25,7 @@ from . import job as jb
 from . import pipeline as pl
 from .files import load_npz
 from .io import LarbedData, tilt_step
-from .nomad import NomadClient, NomadError, RemoteFile
+from .nomad import NOMAD_URLS, NomadClient, NomadError, RemoteFile
 
 S = {"description_width": "150px"}
 BLUE, ORANGE, GREY = "#257de0", "#f47230", "#9c9c9c"
@@ -87,12 +87,17 @@ class Subset:
 class Task:
     """One computation at a time in a thread, with progress bar and stop button."""
 
-    def __init__(self):
+    def __init__(self, name="", hidden=False):
         self.bar = W.FloatProgress(min=0, max=1, layout=_lay("380px"))
         self.msg, self.btn = W.HTML(), W.Button(description="stop", icon="stop", disabled=True, layout=_lay("90px"))
         self.btn.on_click(lambda _: setattr(self, "flag", True))
         self.flag, self.thread = False, None
-        self.box = W.HBox([self.bar, self.btn, self.msg])
+        self.box = W.HBox([W.HTML(f"<b>{name}</b>", layout=_lay("150px")), self.bar, self.btn, self.msg])
+        self.box.layout.display = "none" if hidden else ""
+
+    @property
+    def busy(self):
+        return self.thread is not None and self.thread.is_alive()
 
     def stop(self):
         return self.flag
@@ -104,8 +109,9 @@ class Task:
         self.msg.value = f"<small>{html.escape(text)} ({time.time() - self.t0:.0f} s)</small>"
 
     def run(self, fn, fail=None, block=False):
-        if self.thread is not None and self.thread.is_alive():
-            self.msg.value = "<span style='color:#b00020'>another computation is running</span>"
+        self.box.layout.display = ""
+        if self.busy:
+            self.msg.value = "<span style='color:#b00020'>still running: wait, or press stop</span>"
             return
         self.flag, self.t0, self.bar.value, self.btn.disabled = False, time.time(), 0, False
 
@@ -296,7 +302,8 @@ class App:
         self.server_mode, self.secure = server_mode, secure
         self.allowed_hosts = allowed_hosts or []
         self.trusted = dict(trusted_hosts or {})
-        self.task = Task()
+        # three things can run at the same time: work on the data here, storing and running cluster jobs, showing results
+        self.task, self.task_hpc, self.task_res = Task("computation here"), Task("NOMAD, cluster", True), Task("results", True)
         self.data = self.state = self.inten = self.fit = self.cfg = self.staged = self.cluster = None
         self.sources = []                              # [(upload id or "", path)] of the open data set
         self.stored_crystal = None                     # crystal that came with loaded intensities
@@ -307,7 +314,8 @@ class App:
         for i, (n, _) in enumerate(tabs):
             self.tabs.set_title(i, n)
         self.ui = W.VBox([W.HTML(f"<h3 style='margin:4px 0'>fitLARBED {__version__}</h3><small>Structure factors from "
-                                 "rocking-beam electron diffraction</small>"), self.tabs, self.task.box, self.logbox])
+                                 "rocking-beam electron diffraction</small>"), self.tabs, self.task.box, self.task_hpc.box, self.task_res.box, self.logbox])
+        self.tabs.observe(lambda c: c["new"] == 3 and self._owner_defaults(), "selected_index")
 
     # ------------------------------------------------------------------ helpers
     def log(self, text):
@@ -328,13 +336,13 @@ class App:
     def _image(width="98%"):
         return W.Image(format="png", layout=W.Layout(width=width, display="none"))
 
-    def _button(self, text, fn, status, icon="", style="", thread=True, width="230px"):
+    def _button(self, text, fn, status, icon="", style="", thread=True, width="230px", task=None):
         b = W.Button(description=text, icon=icon, button_style=style, layout=_lay(width))
 
         def click(_):
             err = lambda e: self._say(status, e, False)
             if thread:
-                self.task.run(fn, err)
+                (task or self.task).run(fn, err)
             else:
                 try:
                     fn()
@@ -345,7 +353,7 @@ class App:
 
     # ================================================================== 1 data
     def _tab_data(self):
-        self.w_url = _text("https://nomad-lab.eu/prod/v1/api/v1", "NOMAD API", width="560px")
+        self.w_url = _text(os.environ.get("FITLARBED_NOMAD_API") or NOMAD_URLS["hu"], "NOMAD API", width="560px")
         self.w_token = W.Password(description="app token", style=S, layout=_lay("560px"),
                                   placeholder="not needed inside NOMAD or for public projects")
         self.w_upload = _text("", "project (upload ID)", width="560px")
@@ -356,8 +364,8 @@ class App:
         self.w_files = W.SelectMultiple(options=[], rows=9, layout=_lay("720px"))
         self.w_files.observe(self._enter_folder, "value")
         self.s_data = W.HTML()
-        b = [self._button("list projects", self._projects, self.s_data, "list"),
-             self._button("show folder", self._browse, self.s_data, "folder-open"),
+        b = [self._button("list projects", self._projects, self.s_data, task=self.task_hpc, icon="list"),
+             self._button("show folder", self._browse, self.s_data, task=self.task_hpc, icon="folder-open"),
              self._button("open selected files", self._open_nomad, self.s_data, "cloud", "primary")]
         box = [W.HTML("Select the <b>.nxs</b> file(s) of one scan; files that belong together are merged by their frame "
                       "numbers. The patterns are read from NOMAD on demand."),
@@ -373,8 +381,16 @@ class App:
             _text("0 2 0", "basis reflection 2")
         self.w_u = _num(1.0, "⟨u²⟩ × factor")
         self.w_crystal.observe(self._preset, "value")
-        self.i_data = self._image("60%")
-        return W.VBox(box + [self.s_data, self.i_data, W.HTML("<b>Specimen</b>"),
+        self.i_data, self.i_pat = self._image("98%"), None
+        self.d_scale = W.Dropdown(options=[("logarithmic", "log"), ("linear", "lin")], value="log", description="intensity scale",
+                                  style=S, layout=_lay())
+        self.d_range = W.SelectionRangeSlider(options=[("0", 0.0), ("1", 1.0)], index=(0, 1), description="min, max (counts)",
+                                              continuous_update=False, style=S, layout=_lay("640px"))
+        self.d_box, self._pat, self._quiet = W.HBox([self.d_scale, self.d_range]), None, False
+        self.d_box.layout.display = "none"
+        self.d_scale.observe(lambda c: self._range_options(), "value")
+        self.d_range.observe(lambda c: self._quiet or self._draw_pattern(), "value")
+        return W.VBox(box + [self.s_data, self.d_box, self.i_data, W.HTML("<b>Specimen</b>"),
                              W.HBox([W.VBox([self.w_crystal, self.w_cif, self.w_u]),
                                      W.VBox([self.w_zone, self.w_g1, self.w_g2])])])
 
@@ -443,7 +459,7 @@ class App:
     def _enter_folder(self, c):
         if len(c["new"]) == 1 and c["new"][0][0] == "dir":
             self.w_folder.value = c["new"][0][1]
-            self.task.run(self._browse, lambda e: self._say(self.s_data, e, False))
+            self.task_hpc.run(self._browse, lambda e: self._say(self.s_data, e, False))
 
     def _open_nomad(self):
         files = [p for k, p in self.w_files.value if k == "file"]
@@ -476,27 +492,62 @@ class App:
         """Tab 1: one pattern in 1/Å.  lattice: scale found with the crystal lattice (1/Å per pixel), better than the one
         stored in the files."""
         data = self.data
-        from matplotlib.figure import Figure
-        f = Figure(figsize=(12, 5.2), layout="constrained")
-        a = f.subplots(1, 2, width_ratios=[1.15, 1])
-        n, sc = len(data) // 2, lattice or data.scale
-        m = data[n]
-        c = direct_beam(m)
-        e = (np.array([-.5 - c[1], m.shape[1] - .5 - c[1], m.shape[0] - .5 - c[0], -.5 - c[0]]) * (sc or 1)).tolist()
-        im = a[0].imshow(np.log10(np.clip(m, 0, None) + 5), cmap="magma", extent=e)
-        v = [t for t in (5, 10, 30, 100, 300, 1e3, 3e3, 1e4, 3e4, 1e5) if t < m.max() + 5]
-        b = f.colorbar(im, ax=a[0], shrink=.85, ticks=np.log10(np.array(v) + 5))
-        b.ax.set_yticklabels([f"{t:g}" for t in v])
-        b.set_label("intensity (counts, log)")
-        unit = "1/Å" if sc else "pixels; the files contain no calibration"
-        how = "calibrated with the crystal lattice" if lattice else "calibration stored in the files" if sc else "not calibrated"
-        a[0].set(title=f"pattern {n}, {how}", xlabel=f"x ({unit})", ylabel="y (1/Å)" if sc else "y (pixels)")
-        a[1].scatter(*data.tilts.T, s=4, color=BLUE)
-        a[1].set(title="beam tilts (mrad)", aspect="equal")
-        self._show(self.i_data, f)
+        n = len(data) // 2
+        m = data[n] if self._pat is None or self._pat["data"] is not data else self._pat["m"]
+        new = self._pat is None or self._pat["data"] is not data
+        self._pat = dict(data=data, m=m, n=n, c=direct_beam(m), scale=lattice or data.scale, kept={},
+                         how="calibrated with the crystal lattice" if lattice else "calibration stored in the files"
+                         if data.scale else "not calibrated")
+        if new:
+            self._range_options()
+        else:
+            self._draw_pattern()
         if lattice and data.scale and abs(lattice / data.scale - 1) > .02:
             self.log(f"scale of the patterns from the lattice: {lattice:.5f} 1/Å per pixel; the files say {data.scale:.5f} "
                      f"({100 * (data.scale / lattice - 1):+.0f} %)")
+
+    def _range_options(self):
+        """Steps of the slider: even in the logarithm for both scales, since the direct beam is so much brighter than the rest."""
+        if self._pat is None:
+            return
+        m, log = self._pat["m"], self.d_scale.value == "log"
+        top = max(float(m.max()), 2.0)
+        v = np.geomspace(1, top, 200)
+        if not log:
+            v = np.r_[min(0.0, float(m.min())), v]
+        lo, hi = (max(1.0, float(np.median(m))), top) if log else (v[0], float(np.quantile(m, .9998)))
+        lab = [f"{x:,.0f}" if x >= 100 else f"{x:.3g}" for x in v]
+        self._quiet = True
+        try:
+            self.d_range.index = (0, 0)
+            self.d_range.options = list(zip(lab, v.tolist()))
+            i, j = (int(np.abs(v - x).argmin()) for x in (lo, hi))
+            self.d_range.index = (min(i, len(v) - 2), max(j, i + 1, 1))
+        finally:
+            self._quiet = False
+        self.d_box.layout.display = ""
+        self._draw_pattern()
+
+    def _draw_pattern(self):
+        from matplotlib.colors import LogNorm, Normalize
+        from matplotlib.figure import Figure
+        p = self._pat
+        if p is None:
+            return
+        m, c, sc, log = p["m"], p["c"], p["scale"], self.d_scale.value == "log"
+        lo, hi = self.d_range.value
+        hi = max(hi, lo * 1.1 + .1)                                              # both handles at the same place
+        f = Figure(figsize=(13, 6), layout="constrained")
+        a = f.subplots(1, 2, width_ratios=[1.25, 1])
+        e = (np.array([-.5 - c[1], m.shape[1] - .5 - c[1], m.shape[0] - .5 - c[0], -.5 - c[0]]) * (sc or 1)).tolist()
+        im = a[0].imshow(np.clip(m, lo, None) if log else m, cmap="magma", extent=e,
+                         norm=(LogNorm if log else Normalize)(lo, hi))
+        f.colorbar(im, ax=a[0], shrink=.85, extend="both").set_label("intensity (counts" + (", log)" if log else ")"))
+        unit = "1/Å" if sc else "pixels; the files contain no calibration"
+        a[0].set(title=f"pattern {p['n']}, {p['how']}", xlabel=f"x ({unit})", ylabel="y (1/Å)" if sc else "y (pixels)")
+        a[1].scatter(*p["data"].tilts.T, s=4, color=BLUE)
+        a[1].set(title="beam tilts", xlabel="x (mrad)", ylabel="y (mrad)", aspect="equal")
+        self._show(self.i_data, f)
 
     def _lattice_scale(self, st):
         """1/Å per pixel from the indexed pattern (mean of both directions)."""
@@ -531,7 +582,7 @@ class App:
         b = W.HBox([self._button("preview", self._preview, self.s_ext, "search"),
                     self._button("extract all patterns", self._extract, self.s_ext, "cogs", "primary"),
                     self._button("particle shape", self._shape, self.s_ext, "cube", width="150px"),
-                    self._button("store in NOMAD", self._store, self.s_ext, "cloud-upload", width="170px")])
+                    self._button("store in NOMAD", self._store, self.s_ext, task=self.task_hpc, icon="cloud-upload", width="170px")])
         self.i_shape = self._image()
         up = W.FileUpload(accept=".npz", multiple=False, description="load intensities", layout=_lay("230px"))
         up.observe(lambda c: self._load_int(c["new"]), "value")
@@ -670,6 +721,8 @@ class App:
         if not v:
             return
         f = v[0] if isinstance(v, (list, tuple)) else next(iter(v.values()))
+        if self.task.busy:
+            return self._say(self.s_ext, "a computation with the present data is running: wait, or press stop", False)
         try:
             self._use(ex.Intensities.load(io.BytesIO(bytes(f["content"]))))
         except Exception as e:  # noqa: BLE001
@@ -789,9 +842,10 @@ class App:
 
     def _store(self):
         q = self._need(self.inten, "extract the intensities first")
-        p = os.path.join(self.work_dir, "intensities.npz")
-        q.save(p)
-        r = self.client().upload([p], self._target(), "fitlarbed/" + time.strftime("%Y%m%d_%H%M%S"))
+        with tempfile.TemporaryDirectory() as d:                               # an extraction may run at the same time
+            p = os.path.join(d, "intensities.npz")
+            q.save(p)
+            r = self.client().upload([p], self._target(), "fitlarbed/" + time.strftime("%Y%m%d_%H%M%S"))
         self._say(self.s_ext, f"stored in {r['folder']} of project {r['upload_id']}")
 
     def _target(self):
@@ -814,7 +868,8 @@ class App:
                            "symmetric", "weak-beam potentials")
         self.m_abs = dd([("none", "none"), ("proportional", "proportional"), ("free", "free")], "proportional",
                         "absorption")
-        self.m_centro = W.Checkbox(value=True, description="inversion centre at the origin (real U)", indent=False)
+        self.m_centro = W.Checkbox(value=False, description="inversion centre at the origin (real U)", indent=False)
+        self.s_centro = W.HTML()
         self.m_t = _num(300.0, "thickness (Å)")
         self.m_nodes = _text("", "thickness histogram (Å)", placeholder="e.g. 60 120 200 300 430 600")
         self.m_start = dd([("random phases", "kinematic"), ("zero phases", "patterson"),
@@ -822,8 +877,7 @@ class App:
                            ("fully random", "random")], "kinematic", "start")
         how = [("independent of each other", "many"), ("particle swarm", "swarm")]
         self.m_nstart, self.m_search = _int(1, "number of starts"), dd(how, "many", "several starts")
-        self.h_search = dd(how, "many", "several starts")
-        W.link((self.m_search, "value"), (self.h_search, "value"))
+        self.h_search = dd(how, "swarm", "several starts")
         self.m_stack = dd([("perfect crystal, two twins", "perfect"), ("with stacking faults", "faults"),
                            ("any, rotated layers too", "any")], "faults", "stacking")
         self.m_layers = _int(0, "layers at most (0: auto)")
@@ -849,13 +903,18 @@ class App:
         self.e_show = dd([("the whole scan", "scan"), ("one pattern", "one")], "scan", "show")
         self.e_n = W.IntSlider(value=0, min=0, max=0, description="pattern", continuous_update=False, style=S,
                                layout=_lay("420px"))
-        self.e_az = _text("", "direction of the cut (°)", placeholder="automatic")
+        self.e_az = W.FloatSlider(value=0, min=-90, max=90, step=1, description="direction of the cut (°)", readout_format=".0f",
+                                  continuous_update=False, style=S, layout=_lay("420px"))
+        self.e_auto = W.Checkbox(value=True, description="along the shortest reflections", indent=False)
         self.i_ew, self.s_ew = self._image(), W.HTML()
         for w in (self.m_kind, self.m_sel, self.m_gmax, self.m_cs, self.m_cw, self.m_s1, self.m_s2, self.m_i1, self.m_i2,
-                  self.e_show, self.e_n, self.e_az, self.m_twin):
+                  self.e_show, self.e_n, self.e_auto, self.m_twin):
             w.observe(self._ewald_changed, "value")
+        self.e_az.observe(self._cut_moved, "value")
         for w in (self.m_kind, self.m_sel, self.w_mode):
             w.observe(self._which_fields, "value")
+        for w in (self.m_centro, self.w_crystal, self.w_cif):
+            w.observe(self._centro_hint, "value")
         b = W.HBox([self._button("count beams", self._count, self.s_fit, "calculator"),
                     self._button("scan thickness", self._scan, self.s_fit, "line-chart"),
                     self._button("fit here", self._run_fit, self.s_fit, "play", "primary"),
@@ -866,6 +925,10 @@ class App:
                    "takes a few minutes the first time.</small>"),
             W.HBox([self.m_stack, self.m_layers, self.m_sym])])
         self._which_fields()
+        self._centro_hint()
+        from .manual import TAB3
+        manual = W.Accordion(children=[W.HTML(TAB3)], selected_index=None)
+        manual.set_title(0, "Instructions: what the buttons and parameters mean")
         return W.VBox([
             W.HTML("Strong beams are coupled exactly, weak beams through Bethe potentials (Wang &amp; De Graef 2016), so "
                    "that reflections of high order take part at little cost. Use this tab for tests; long fits with "
@@ -873,14 +936,15 @@ class App:
             W.HTML("<b>Which beams take part</b>"),
             W.HBox([W.VBox([self.m_kind, self.m_gmax, self.m_sel]),
                     W.VBox([self.m_cs, self.m_cw, self.m_i1, self.m_i2, self.m_s1, self.m_s2]),
-                    W.VBox([self.e_show, self.e_n, self.e_az,
-                            self._button("show the Ewald sphere", self._ewald, self.s_ew, "globe")])]),
+                    W.VBox([self.e_show, W.HBox([self.e_n, *self._arrows(self.e_n)]),
+                            W.HBox([self.e_az, *self._arrows(self.e_az, -90, 90)]), self.e_auto,
+                            self._button("show the Ewald sphere", self._ewald, self.s_ew, "globe", thread=False)])]),
             self.box_layers, self.s_ew, self.i_ew,
             W.HTML("<b>Model and fit</b>"),
             W.HBox([W.VBox([self.m_start, self.m_nstart, self.m_search, self.m_epochs, self.m_lr, self.m_kin, self.m_gdata]),
                     W.VBox([self.m_t, self.m_nodes, self.m_twin, self.m_method, self.m_abs, self.m_conv, self.m_convfit]),
                     W.VBox([self.m_scale, self.m_rel, self.m_floor, self.m_ft, self.m_fstep, self.m_bend, self.m_bg,
-                            self.m_centro])]),
+                            self.m_centro, self.s_centro])]),
             W.HTML("<small><b>several starts</b>: <i>independent</i> fits, the one with the lowest misfit is shown; or a "
                    "<i>particle swarm</i>: for the first 60 % of the epochs, every start is drawn again and again towards its "
                    "own best point and towards the best of three others; then they refine the best solutions and their "
@@ -894,7 +958,7 @@ class App:
                    "scattering count more (1/C₂, after G. Kornilov); helps fits that start from random phases. While "
                    "the weights change, the misfit may rise; compare only its final values. "
                    "<b>convergence</b>: semi-angle of the illumination; 0 = parallel, otherwise four times slower.</small>"),
-            b, self.s_fit, self.i_fit, self.i_stack, self.i_local, self.i_cmp])
+            b, self.s_fit, self.i_fit, self.i_stack, self.i_local, self.i_cmp, manual])
 
     def _which_fields(self, _=None):
         """Show only the settings that matter for this model and selection."""
@@ -910,6 +974,45 @@ class App:
             w.layout.display = "none" if lay else ""
         self.box_layers.layout.display = "" if lay else "none"
 
+    def _arrows(self, slider, low=None, high=None):
+        """Two small buttons that move a slider by one; with low, high it goes round (directions)."""
+        out = []
+        for d, icon, tip in ((-1, "caret-left", "one less"), (1, "caret-right", "one more")):
+            b = W.Button(icon=icon, tooltip=tip, layout=W.Layout(width="34px"))
+
+            def click(_, d=d):
+                v = round(slider.value) + d
+                if low is not None and not low <= v <= high:                     # a cut at 91 deg is the one at -89 deg
+                    v += 180 if v < low else -180
+                slider.value = min(max(v, slider.min), slider.max)
+            b.on_click(click)
+            out.append(b)
+        return out
+
+    def _cut_moved(self, _=None):
+        if self._moving:
+            return
+        self._moving = True                                                    # chosen by hand: no longer automatic
+        self.e_auto.value = False
+        self._moving = False
+        self._ewald_changed()
+
+    _moving = False
+
+    def _centro_hint(self, _=None):
+        """Does the structure allow real structure factors?"""
+        try:
+            ok = cr.inversion_at_origin(self.frame(False).crystal)
+        except Exception:  # noqa: BLE001
+            self.s_centro.value = ""                                           # no structure yet
+            return
+        on = self.m_centro.value
+        if ok:
+            t = "" if on else "this crystal has one: ticking halves the number of unknowns"
+        else:
+            t = "this crystal has no inversion centre at the origin: " + ("remove the tick" if on else "leave this off")
+        self.s_centro.value = f"<small style='color:{'#b00020' if on and not ok else '#555'}'>{t}</small>"
+
     def _ewald(self):
         """Ewald sphere from the side and from above, with the role of every reflection."""
         from .views import ewald_figure
@@ -919,7 +1022,14 @@ class App:
         mo = self.options()[0]
         if mo.selection == "data" and self.inten is None:
             raise ValueError("the selection by measured intensity needs the intensities (tab 2)")
-        az = _floats(self.e_az.value, 1)[0] if self.e_az.value.strip() else None
+        from .views import shortest_direction
+        if self.e_auto.value:
+            az = shortest_direction(self.frame(), mo)
+            moving, self._moving = self._moving, True
+            self.e_az.value = round(az, 1)
+            self._moving = moving
+        else:
+            az = self.e_az.value
         self._show(self.i_ew, ewald_figure(self.frame(), mo, t, n, self.inten, az))
         text = "The layer model couples all rods up to |g| exactly. " if mo.kind == "layers" else (
             "Shaded: distance from the Ewald sphere within which a reflection is strong (blue) or weak (orange)"
@@ -931,8 +1041,8 @@ class App:
                                      "The recorded tilts are shown; they are calibrated in tab 2."))
 
     def _ewald_changed(self, _=None):
-        if self.i_ew.layout.display == "none" or (self.task.thread is not None and self.task.thread.is_alive()):
-            return                                                             # not shown yet, or a fit is running
+        if self.i_ew.layout.display == "none" or self._moving:
+            return                                                             # not shown yet
         try:
             self._ewald()
         except Exception as e:  # noqa: BLE001
@@ -1051,7 +1161,7 @@ class App:
         z = load_npz(p)
         r = dict(name=many[0][0] if many else "fit", z=z, meta=json.loads(str(z["meta"])))
         self._show(self.i_fit, jb.figure([r] + [dict(name=m, z=dict(history=np.array(g.history))) for m, g in many[1:]],
-                                         self.frame()))
+                                         f.frame))
         self.i_stack.layout.display = "none"
         if "stacks" in z:
             self._show(self.i_stack, stack_figure(z))
@@ -1084,8 +1194,9 @@ class App:
         self.h_venv, self.h_mail = _text(d["venv"], "Python environment"), _text("", "e-mail")
         self.h_token = W.Password(description="token for the cluster", style=S, layout=_lay(),
                                   placeholder="automatic")
+        self.s_owner = W.HTML()
         self.s_stage, self.h_cmd = W.HTML(), W.Textarea(layout=W.Layout(width="98%", height="70px", display="none"))
-        stage = self._button("1. store the job in NOMAD", self._stage, self.s_stage, "cloud-upload", "primary", width="260px")
+        stage = self._button("1. store the job in NOMAD", self._stage, self.s_stage, task=self.task_hpc, icon="cloud-upload", style="primary", width="260px")
         self.h_lib = W.VBox(self._ssh_library())
         self.h_host = _text(os.environ.get("FITLARBED_SSH_HOST", ""), "login node of the cluster",
                             placeholder="hpc.example.org")
@@ -1096,9 +1207,9 @@ class App:
         self.h_trust = W.Checkbox(value=False, description="the fingerprint is correct", indent=False,
                                   layout=W.Layout(display="none"))
         self.h_out = W.Textarea(layout=W.Layout(width="98%", height="170px"), disabled=True)
-        row = W.HBox([self._button("2. log in and submit", self._submit, self.s_ssh, "paper-plane", "primary"),
-                      self._button("queue and log", self._status, self.s_ssh, "refresh", width="150px"),
-                      self._button("cancel the job", self._cancel, self.s_ssh, "ban", width="150px"),
+        row = W.HBox([self._button("2. log in and submit", self._submit, self.s_ssh, task=self.task_hpc, icon="paper-plane", style="primary"),
+                      self._button("queue and log", self._status, self.s_ssh, task=self.task_hpc, icon="refresh", width="150px"),
+                      self._button("cancel the job", self._cancel, self.s_ssh, task=self.task_hpc, icon="ban", width="150px"),
                       self._button("log out", self._logout, self.s_ssh, "sign-out", thread=False, width="110px")])
         return W.VBox([
             W.HTML("The job (settings and code) is stored in the NOMAD project of tab 1. The cluster pulls it and the raw "
@@ -1107,7 +1218,7 @@ class App:
             W.HBox([W.VBox([self.h_name, self.h_src, self.h_epochs, self.h_seeds, self.h_search, self.h_patt,
                             self.h_struct]),
                     W.VBox([self.h_part, self.h_gres, self.h_acc, self.h_time, self.h_par]),
-                    W.VBox([self.h_mod, self.h_venv, self.h_mail, self.h_token])]),
+                    W.VBox([self.h_mod, self.h_venv, self.h_mail, self.h_token])]), self.s_owner,
             W.HTML("<small><b>token for the cluster</b>: leave empty to have one made. If your NOMAD does not allow that: "
                    "NOMAD profile menu &gt; Settings &gt; Tokens, new token with the scopes uploads:read and "
                    "uploads:write, and paste it here. It becomes part of the start script only.</small>"),
@@ -1123,6 +1234,31 @@ class App:
             W.HTML("<b>Or submit from your computer</b> (ssh key, VPN): run this command in a terminal. It contains an "
                    "access token, so do not pass it on."), self.h_cmd])
 
+    def _owner_defaults(self):
+        """Account, user name and e-mail of tab 4 from the owner of the NOMAD project, where nothing was entered."""
+        key = (self.w_url.value, self.w_token.value, self.w_upload.value.strip())
+        if not key[2] or key == getattr(self, "_owner_key", None):
+            return
+        self._owner_key = key
+
+        def ask():
+            try:
+                o = NomadClient(key[0], key[1], timeout=20).owner(key[2])
+            except Exception as e:  # noqa: BLE001
+                self._owner_key = None                                           # asked again next time
+                return self._say(self.s_owner, f"owner of the project not available ({e})", False)
+            old, self._owner = getattr(self, "_owner", {}), dict(account=o["username"], user=o["username"], mail=o["email"])
+            for k, w in (("account", self.h_acc), ("user", self.h_user), ("mail", self.h_mail)):
+                if not w.value.strip() or w.value == old.get(k):                 # never over something entered by hand
+                    w.value = self._owner[k]
+            self._say(self.s_owner, f"Account, user name{' and e-mail' if o['email'] else ''} are those of "
+                                    f"{o['name'] or o['username'] or 'the owner'}, the owner of the NOMAD project"
+                                    + ("" if o["email"] else " (NOMAD shows the e-mail address only to the owner)")
+                                    + ". Change them if your cluster uses others; without an account of your own there, leave "
+                                      "'account' empty.")
+        self._owner_thread = threading.Thread(target=ask, daemon=True)
+        self._owner_thread.start()
+
     def _ssh_library(self):
         """Nothing if the SSH library is there; else a note, and a button that installs it (own computer only)."""
         from .submit import has_ssh
@@ -1135,11 +1271,11 @@ class App:
                                "below.")]
         self.s_lib = W.HTML()
         return [W.HTML(t + "Install it with this button, or use the command below."),
-                self._button("install paramiko", self._install_ssh, self.s_lib, "download", "warning"), self.s_lib]
+                self._button("install paramiko", self._install_ssh, self.s_lib, task=self.task_hpc, icon="download", style="warning"), self.s_lib]
 
     def _install_ssh(self):
         from .submit import install_ssh
-        self.task.progress(.3, "installing paramiko")
+        self.task_hpc.progress(.3, "installing paramiko")
         install_ssh(self.log)
         self._say(self.s_lib, "installed; you can log in now")
         self.h_lib.children = [self.s_lib]
@@ -1155,9 +1291,11 @@ class App:
             runs.append(dict(start="structure", seed=0))
         if not runs:
             raise ValueError("at least one start is needed")
-        swarm = self.h_search.value == "swarm"
-        if swarm and (min(sum(r["start"] != "structure" for r in runs), self.h_par.value) < 2):
-            raise ValueError("a particle swarm needs several starts and at least two fits at the same time")
+        search = self.h_search.value
+        if search == "swarm" and min(sum(r["start"] != "structure" for r in runs), self.h_par.value) < 2:
+            search = "many"
+            self.log("no particle swarm: it needs several starts without the known structure, and at least two fits at the "
+                     "same time; the fits of this job are independent")
         if raw and (not self.sources or any(not u for u, _ in self.sources)):
             raise ValueError("open the data from NOMAD (tab 1), or send the intensities extracted here")
         if not raw:
@@ -1172,7 +1310,7 @@ class App:
         if raw and not three and self.state is not None:                    # what was found here is used on the cluster, too
             s.beam = tuple(self.state.centres.mean(0))
             s.basis = tuple(map(tuple, self.state.basis))
-        return jb.make_config(name, fr.crystal, fr.zone, fr.gx, self.m_t.value, mo, fo, runs, search=self.h_search.value,
+        return jb.make_config(name, fr.crystal, fr.zone, fr.gx, self.m_t.value, mo, fo, runs, search=search,
                               data=dict(files=[dict(upload_id=u, path=p) for u, p in self.sources]) if raw else None,
                               extraction=s if raw else None, intensities=None if raw else "intensities.npz", slurm=sl,
                               extraction3d=self.settings3d() if three else None,
@@ -1187,7 +1325,7 @@ class App:
         if not cl.token:
             raise ValueError("a NOMAD login or app token is needed to store the job (tab 1)")
         self.staged = jb.stage(d, c, cl.url, cl.token, host=self.h_host.value.strip() or "hpc",
-                               progress=lambda a, b: self.task.progress(a / b, "storing the job in NOMAD"), log=self.log,
+                               progress=lambda a, b: self.task_hpc.progress(a / b, "storing the job in NOMAD"), log=self.log,
                                job_token=self.h_token.value)
         self.cfg = c
         self.h_cmd.value, self.h_cmd.layout.display = self.staged["command"], ""
@@ -1212,7 +1350,7 @@ class App:
             self.trusted[c.label] = pending[1]
         if not self.h_pass.value:
             raise SubmitError("enter your password for the cluster")
-        self.task.progress(0.05, f"connecting to {c.label}")
+        self.task_hpc.progress(0.05, f"connecting to {c.label}")
         try:
             c.connect(self.h_pass.value, self.h_code.value)
         except UnknownHost as e:
@@ -1237,8 +1375,8 @@ class App:
         def line(t):
             lines.append(t)
             self.h_out.value = "\n".join(lines[-200:])
-            self.task.progress(min(.95, .1 + len(lines) / 60), t[:80])
-        c.start(self.staged["script"], self.cfg["name"], line, self.task.stop)
+            self.task_hpc.progress(min(.95, .1 + len(lines) / 60), t[:80])
+        c.start(self.staged["script"], self.cfg["name"], line, self.task_hpc.stop)
         self._say(self.s_ssh, f"submitted on {c.host}; the results appear in tab 5")
 
     def _status(self):
@@ -1261,8 +1399,8 @@ class App:
         self.r_save = W.HTML()
         return W.VBox([W.HTML("Results of cluster jobs in the NOMAD project of tab 1. The fit with the lowest misfit is "
                               "shown; no reference structure is needed for this choice."),
-                       W.HBox([self.r_job, self._button("find jobs", self._jobs, self.s_res, "list", width="130px"),
-                               self._button("show / refresh", self._results, self.s_res, "refresh", "primary",
+                       W.HBox([self.r_job, self._button("find jobs", self._jobs, self.s_res, task=self.task_res, icon="list", width="130px"),
+                               self._button("show / refresh", self._results, self.s_res, task=self.task_res, icon="refresh", style="primary",
                                             width="160px")]), self.s_res, self.i_res, self.r_table])
 
     def _jobs(self):

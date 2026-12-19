@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Christoph T. Koch
+"""Instructions shown in the dashboard."""
+
+
+def _table(rows):
+    c = "style='padding:3px 14px 3px 0;vertical-align:top;line-height:1.45'"
+    return "<table>" + "".join(f"<tr><td {c}><b>{a}</b></td><td {c}>{b}</td></tr>" for a, b in rows) + "</table>"
+
+
+def _part(title, rows, text=""):
+    return f"<h4 style='margin:14px 0 4px 0'>{title}</h4>{text}{_table(rows)}"
+
+
+TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
+    ("1", "Extract or load the intensities in tab 2, and choose the crystal in tab 1."),
+    ("2", "Press <i>show the Ewald sphere</i> and choose the beams: the strong ones should carry most of the measured "
+          "intensity, the weak ones most of the rest."),
+    ("3", "Press <i>count beams</i>. More than about 100 strong beams are slow without a GPU."),
+    ("4", "Beam model: press <i>scan thickness</i> for a start value. Then <i>fit here</i> with the start <i>known "
+          "structure</i> and 20 to 50 epochs. If R does not become small, the film, the thickness or the beams are wrong, "
+          "and random starts will not help."),
+    ("5", "Try random phases with several starts; long runs belong on the cluster (tab 4). Cluster jobs use the settings "
+          "of this tab."),
+]) + _part("Buttons", [
+    ("show the Ewald sphere", "Draws the beams that the present settings select. Afterwards the drawing follows every change."),
+    ("count beams", "Mean number of strong and weak beams, number of unknown structure factors and of measured intensities."),
+    ("scan thickness", "R of the known structure for single thicknesses from 4 to 200 nm; puts the best one into "
+                       "<i>thickness</i>. Beam model only."),
+    ("fit here", "Starts a new fit on this computer. Saved as <code>fit.npz</code> in the results folder."),
+    ("continue", "Goes on with the present fit (of several starts: the best one) for another number of <i>epochs</i>. Settings "
+                 "changed in between are not used, except <i>epochs</i>."),
+    ("stop", "Next to the progress bar. The result so far is kept and shown. Jobs and results have their own bars and run at "
+             "the same time."),
+]) + _part("Which beams take part", [
+    ("model", "<i>beams</i>: Bloch equation for a flat crystal. <i>layer by layer</i>: films of layered crystals such as Bi₂Se₃, "
+              "with twins and stacking faults; needs the lattice <i>3D, thin film</i> in tab 2."),
+    ("beams up to |g|", "Reflections beyond this length are left out (1/Å)."),
+    ("select beams by", "<i>coupling, or |s| in 3D</i>: the usual choice. <i>distance |s|</i>: distance of the reflection from "
+                        "the Ewald sphere. <i>coupling</i>: |s|/(λ|U|), so that reflections with a large possible structure "
+                        "factor are kept further away from the sphere. <i>measured intensity</i>: what is strong in the data; "
+                        "reflections that were not measured follow |s|, and in 3D only reflections within the weak limit of |s| count."),
+    ("strong, weak", "Limits of the chosen criterion. <b>Strong</b> beams are coupled exactly; the time grows with the square to "
+                     "the cube of their number. <b>Weak</b> beams enter as a perturbation, at little cost. A larger limit for |s| and "
+                     "|s|/λ|U| means more beams, a larger limit for the intensity means fewer."),
+    ("show, pattern", "The beams of one pattern, or all that are selected anywhere in the scan."),
+    ("direction of the cut", "Direction in the pattern of the side view. The arrows turn it by 1°. <i>along the shortest "
+                             "reflections</i> chooses it automatically."),
+    ("the drawing", "Solid line: Ewald sphere; dotted: at both ends of the scan; shaded: where a reflection counts as strong (blue) "
+                    "or weak (orange). The height is stretched. From above, the circle is where s = 0. Below: the measured strength "
+                    "of the beams, and the share of the intensity in each group."),
+]) + _part("Layer model", [
+    ("stacking", "<i>perfect</i>: undisturbed crystal, both twins side by side. <i>with stacking faults</i>: every layer may sit in any "
+                 "of the other lateral positions. <i>any</i>: layers may also be rotated by 180°; much slower."),
+    ("layers at most", "Thickest stack that is tried with faults; 0 = automatic (10, or 7 with rotated layers)."),
+    ("equal U for equivalent reflections", "One value for all reflections that the symmetry of the crystal makes equal. Far "
+                                           "fewer unknowns. Switch it off if the film may have a lower symmetry."),
+], "<p>The film (maps, stacking) is found first, with the known structure. All starts share it.</p>") + _part("Start and search", [
+    ("start", "<i>random phases</i>: magnitudes from the data, random phases (random signs for real U). <i>zero phases</i>: the same with "
+              "phases zero. <i>known structure</i>: values of the crystal in tab 1, a test of model and film. <i>known, disturbed</i>: "
+              "every value changed by up to 40 %. <i>fully random</i>: magnitudes from the composition only."),
+    ("number of starts", "Each has other random numbers. The one with the lowest misfit is shown."),
+    ("several starts", "<i>independent</i>, or a <i>particle swarm</i>: for 60 % of the epochs every start is drawn towards its own best "
+                       "point and the best of three others, then the best solutions and their variants are refined."),
+    ("epochs", "One epoch uses every pattern once (large scans with the layer model: a part of them, in turns)."),
+    ("step", "Change of U per step, relative to the expected |U|. 0.02 is usual. Smaller if the misfit jumps."),
+    ("kinematic weights until", "Share of the epochs (0 to 1) in which intensities with little multiple scattering count more (after "
+                                "G. Kornilov). Try 0.5 for random phases. The misfit may rise meanwhile. 0 = off."),
+    ("compare |g| ≤", "Only reflections up to this length are compared with the data; 0 = all."),
+]) + _part("Crystal and beam", [
+    ("thickness", "Start value in Å."),
+    ("thickness histogram", "Several thicknesses in Å whose shares are fitted, for uneven crystals; empty = one thickness."),
+    ("twin domains", "Second orientation beside the first one; their shares are fitted (beam model)."),
+    ("weak-beam potentials", "Three forms of the perturbation; <i>symmetric</i> is the default and conserves the number of electrons."),
+    ("absorption", "Loss into inelastic and thermal diffuse scattering. <i>none</i>; <i>proportional</i>: the same ratio U′/U for all "
+                   "reflections, one unknown, the start value is 0; <i>free</i>: a U′ of its own for every reflection, which doubles the "
+                   "number of unknowns."),
+    ("convergence", "Semi-angle of the illumination in mrad; 0 = parallel beam. Four times slower. Optionally refined."),
+    ("inversion centre at the origin", "Off: complex U, magnitude and phase are free. On: real U, only the sign is open, half the "
+                                       "unknowns; correct only if the structure has an inversion centre at the origin. The note below it "
+                                       "says whether the chosen crystal has one."),
+]) + _part("Comparison with the data", [
+    ("intensity scale", "<i>one per pattern</i> if the beam current or the illuminated area changes; <i>one for all</i> for thin films and "
+                        "whenever the thickness is to be found from the intensities."),
+    ("relative error, error floor", "Assumed errors: a share of each intensity, and a share of the largest one. They decide how much "
+                                    "strong and weak reflections count. A larger floor gives weak reflections less weight."),
+    ("tilt error/frame", "Expected random error of the tilt of each pattern (mrad). If > 0, every tilt is refined. 0 = off."),
+    ("constant background", "One constant per reflection for diffuse intensity that the extraction has left."),
+]) + _part("Uneven specimen", [
+    ("local crystal tilt, thickness, twin share, bending", "These become smooth maps over the beam tilt. For specimens over which the "
+                                                           "beam moves during the scan (wrinkles, folds)."),
+    ("step of the maps", "Distance of their support points in mrad. Smaller = finer maps, more unknowns."),
+    ("bent in the beam", "The orientation varies inside the illuminated area: start value as a vector (x y) in mrad (rms), for "
+                         "example <code>15 0</code>. Needed for <i>local bending</i>. Several times slower."),
+]) + _part("Reading the result", [
+    ("misfit (chi²)", "Mean squared deviation in units of the assumed error. Compare it only between fits with the same data and error "
+                      "settings."),
+    ("R", "Sum of the deviations divided by the sum of the measured intensities."),
+    ("correlation with the structure model", "Comparison with the crystal of tab 1, for tests only. The fit does not use it (except for "
+                                             "the start <i>known structure</i> and the film of the layer model)."),
+    ("caution", "A low R does not prove that the structure factors are right. Compare several starts: only what they have in common is "
+                "determined by the data."),
+]) + "</div>"
