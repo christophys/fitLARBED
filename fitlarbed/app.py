@@ -412,7 +412,7 @@ class App:
             self.m_kind.value, self.m_bend.value, self.m_t.value = "layers", "15 0", 75
             self.m_twin.value = "-1 0 0; 0 -1 0; 0 0 1"
             self.m_ftilt.value = self.m_fthick.value = self.m_fbend.value = self.m_bg.value = True
-            self.m_abs.value, self.m_floor.value, self.m_scale.value, self.m_ft.value = "none", 0.005, "global", 0.0
+            self.m_abs.value, self.m_floor.value, self.m_scale.value, self.m_ft.value = "proportional", 0.005, "global", 0.0
         elif c["new"] == "K2Nb14O36":
             self.w_zone.value, self.w_g1.value, self.w_g2.value = "0 0 1", "1 0 0", "0 1 0"
             self.w_mode.value, self.w_gmax.value, self.m_gmax.value = "crystal", 0.9, 0.75

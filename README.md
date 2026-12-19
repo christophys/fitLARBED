@@ -18,6 +18,9 @@ sets can be exchanged through the arrays of intensities.
 
 In Jupyter: `from fitlarbed.app import App; App().ui`
 
+The NOMAD address in tab 1 is that of HU Berlin by default; the environment variable `FITLARBED_NOMAD_API` sets another one. Work on the
+data, storing and running cluster jobs, and showing results can run at the same time. Tab 3 has instructions at its end.
+
 | Tab | What it does |
 |---|---|
 | 1 Data | opens the `.nxs` files of one scan from a NOMAD project (read on demand) or from disk; crystal and zone axis |
@@ -145,6 +148,18 @@ explains maxima at l = 0 of the {1 0} rods that are forbidden in either twin.
 The film is bent inside the beam by about 20 mrad (rms) and about 7 layers thick (mean 66 Å):
 
 ![Bi2Se3: maps](docs/bi2se3_maps.png)
+
+**Absorption** (start: known structure, 60 epochs, same film; R of the withheld tilts):
+
+| absorption | real U: misfit / R | complex U: misfit / R | deviation of real U from the known ones, 0.5 < \|g\| < 0.9 |
+|---|---|---|---|
+| none | 1.324 / 21.0 % | 1.292 / 20.8 % | 41 % |
+| proportional, U′ = κ U | 1.314 / 21.0 % | 1.286 / 20.8 % | 37 % |
+| free, one U′ per reflection | 1.221 / 20.4 % | 1.205 / 20.1 % | 45 % |
+
+The fitted κ = 0.13 agrees with thermal diffuse scattering calculated for the known structure (Einstein model, mean 0.15). With one U′ per
+reflection the strongest come close to the calculated ones (correlation of all within reach 0.61), the weak ones do not. Absorption
+therefore improves this fit only a little; it is not what limits it.
 
 Eight starts with random phases, 40 epochs each, the stacking taken from the known structure:
 
