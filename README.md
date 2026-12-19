@@ -22,7 +22,7 @@ In Jupyter: `from fitlarbed.app import App; App().ui`
 |---|---|
 | 1 Data | opens the `.nxs` files of one scan from a NOMAD project (read on demand) or from disk; crystal and zone axis |
 | 2 Intensities | lattice (one zone axis, 3D, or thin film), lens distortion, spot shape, intensities; loads intensities stored in NOMAD; particle shape from the streaks |
-| 3 Model and fit | beam selection, thickness, test fits, comparison with the measured LARBED maps |
+| 3 Model and fit | beam selection with the Ewald sphere from the side and from above, beam or layer model, test fits with one or many starts, comparison with the measured LARBED maps |
 | 4 GPU cluster | stores the job in NOMAD and submits it with address, user name and password, or with a command |
 | 5 Results | reads progress and results of the cluster jobs from NOMAD |
 
@@ -51,6 +51,12 @@ intensities are computed, too, so measured weak reflections contribute to the fi
 | \|g\| ≤ 1.6, c_s = 10, c_w = 60 (used for the fits below) | 42 + 150 | 13 / 15 / 19 % |
 | \|g\| ≤ 1.8, c_s = 40, c_w = 100 (for GPUs) | 165 + 137 | 2 / 2 / 3 % |
 
+Beams are selected by the distance from the Ewald sphere |s|, by |s|/λ|U|, or by their **measured intensity** in the pattern
+(median with the four neighbouring tilts; clipped spots count as strong; reflections that were not measured follow |s|). Tab 3 shows
+the choice, for one pattern or the whole scan (after the display of QEDA; here MgO):
+
+![Ewald sphere and beam selection](docs/ewald.png)
+
 Within 15 mrad of the zone axis the errors are about twice as large or more, up to 35 % with c_s = 10 and 12 % with c_s = 40.
 
 **Three-dimensional lattices** (`lattice3d.py`, `pipeline3d.py`). For large cells along the beam or tilted crystals, the
@@ -73,6 +79,16 @@ and side, give the mean particle width L, which can be compared with the fitted 
 **Uneven specimens.** If the beam moves over the specimen during the scan, crystal tilt, thickness, twin share and bending inside
 the beam can be smooth maps over the beam tilt (bicubic splines; `ModelOptions.field`, tab 3 *Uneven specimen*). Check them with
 tilts withheld from the fit.
+
+**Layer model** (`layers.py`). For films of layered crystals: the wave is propagated layer by layer with all rods (h k), so that twins
+and stacking faults of any kind can be included. With the known structure, the maps of the uneven specimen are fitted, then all
+stackings of up to 10 layers are calculated and the ones that explain the data are chosen (matching pursuit, shares ≥ 0). Every start
+then uses this film. Equivalent structure factors are kept equal.
+
+**Many starts** (`search.py`). Independent of each other, or as a **particle swarm**: in the first 60 % of the epochs each start
+alternates gradient steps with moves towards its own best point and the best of three others. Variants of one solution (other origin,
+all signs reversed, inverted structure) are brought together for this, and in the last 40 % the best solutions are refined in all their variants.
+On a cluster the fits exchange their best points through the job folder. A start from the known structure never takes part.
 
 **Fit** (`fit.py`). Parameters: U_g (relative to the magnitude expected from the composition, with a weak prior of that
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
@@ -111,22 +127,40 @@ pairs agree within 7–21 %. The refinement from cell and composition alone is n
 
 **Bi₂Se₃ film, measured** (`examples/bi2se3_fit.py`; NOMAD project xIocFzVpS36t0x4NHSDZtg): twinned 60 : 40 film with a fold
 under the beam. The places of the maxima on the rods show that the true beam tilts are 19 % (x) and 4 % (y) larger than recorded;
-the dashboard now corrects this by itself. With **bulk structure factors held fixed**, smooth maps lower R from 50 % to 34 %, the same
-for tilts that were not fitted:
+the dashboard now corrects this by itself. The layer model
+(`examples/bi2se3_layers.py`) finds twins with **stacking faults**: parts of the film are stacked A B A B instead of A B C A B C, which
+explains maxima at l = 0 of the {1 0} rods that are forbidden in either twin.
 
-![Bi2Se3: measured, flat film, maps](docs/bi2se3_maps_fit.png)
+![Bi2Se3: measured and layer model](docs/bi2se3_layers_fit.png)
+
+![Bi2Se3: stacking](docs/bi2se3_stacks.png)
+
+| film, start: known structure | R, bulk U fixed | R, U refined | deviation of U from the known ones |
+|---|---|---|---|
+| one orientation | 38 % | 30 % | 56 % |
+| twins side by side | 31 % | 23 % | 44 % |
+| twins and stacking faults | 27 % | 21 % | 31 % |
+
+(R of tilts withheld from the fit; from the study that led to the layer model. The example gives 21.0 % for the withheld tilts.)
+The film is bent inside the beam by about 20 mrad (rms) and about 7 layers thick (mean 66 Å):
 
 ![Bi2Se3: maps](docs/bi2se3_maps.png)
 
-The film is bent inside the beam by about 20 mrad (rms) about one axis, and its mean orientation drifts by about ± 5–10 mrad. These
-maps hardly depend on the structure factors used. The thickness increases towards the lower right in all fits, but its
-absolute value does not follow from the fit (mean 32–70 Å), because thinner films with larger U_g fit as well.
-The structure factors are **not determined**: zero phases reach R = 21 %, the known structure 23 %, with different U_g.
+Eight starts with random phases, 40 epochs each, the stacking taken from the known structure:
+
+| | lowest misfit | correlation of all eight with the known structure (best variant) |
+|---|---|---|
+| independent | 1.409 | 0.53 – 0.93 |
+| particle swarm | 1.382 | 0.81 – 0.94 |
+| for comparison: start from the known structure, 60 epochs | 1.324 | 0.975 |
+
+All signs reversed gives a clearly higher misfit. The two inversion centres (origin in or between the layers) are **not** told apart safely:
+the solution with the lowest misfit of the swarm has the origin in the wrong one (correlation 0.84); the right one, next in the list, has 0.94.
 
 ![Bi2Se3: rods](docs/rods.png)
 
 **Limits.** Random starts did not converge for Ga₂O₃ at 7200 K. A poor solution has a clearly higher misfit for Ga₂O₃ and MgO, but
-not for Bi₂Se₃. Phonon correlations and counting noise are not part of the simulation. Nothing has run on a real cluster or
+only a slightly higher one for Bi₂Se₃. The layer model takes the stacking from the known structure. Phonon correlations and counting noise are not part of the simulation. Nothing has run on a real cluster or
 GPU yet.
 
 ## NeXus files
@@ -143,6 +177,7 @@ GPU yet.
    on your computer (ssh key).
 3. The cluster pulls job and raw data through the NOMAD REST API (in chunks, resumable), extracts the intensities and runs
    one fit per GPU as a SLURM array; progress and results are pushed to `hpc_jobs/<job>/results/`.
+   With several starts as a particle swarm, the fits inform each other while they run at the same time.
    `./submit.sh` in `~/fitlarbed_jobs/<job>` continues after a crash or time limit.
 
 The cluster uses a NOMAD token with limited lifetime: a new personal access token for uploads only (NOMAD ≥ 1.4.3), else a new
