@@ -499,12 +499,14 @@ class LayerFit(Fit):
                 m.hk.tolist())}
             idx, acc = m.t_idx.cpu().numpy(), [[] for _ in m.uhkl]
             bg = np.array([np.quantile(self.I_np[q, r], .05) if (q := self.use[:, r]).any() else 0.0 for r in range(len(m.hk))])
+            raw = np.where(self.col >= 0, self.inten.I[:, self.col], np.nan) / self.norm             # clipped maxima, too: they
+            fine = np.isfinite(raw) & (self.use | (raw > .3))                                        # are lower limits
             for j, (a, b, _) in enumerate(m.H.tolist()):
                 r = look.get((a, b))
                 if r:
-                    k = (s[:, j] < .006) & self.use[:, r]
+                    k = (s[:, j] < .006) & fine[:, r]
                     if k.sum() >= 3:
-                        acc[idx[j]].append(max(float(np.mean(self.I_np[k, r])) - bg[r], 0))
+                        acc[idx[j]].append(max(float(np.mean(raw[k, r])) - bg[r], 0))
             v = np.array([np.sqrt(np.mean(a)) if a else np.nan for a in acc])
             ok = np.isfinite(v)
             self._mag = v * np.sqrt((m.env[ok] ** 2).sum() / max((v[ok] ** 2).sum(), 1e-12))

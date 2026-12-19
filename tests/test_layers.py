@@ -11,7 +11,7 @@ from fitlarbed import layers as ly
 from fitlarbed.extract import Intensities
 from fitlarbed.fit import Fit, FitOptions, make_fit
 from fitlarbed.model import LarbedModel, ModelOptions, measured_strength
-from fitlarbed.search import Board, Particle, run_many, same_origin
+from fitlarbed.search import Board, Particle, Variants, run_many
 
 E = 1.2e5
 
@@ -111,20 +111,34 @@ def test_swarm_exchanges_and_keeps_the_known_structure_out(tmp_path):
     f = make("kinematic", 3)
     A.put(0, 1.0, f.ref, 4)
     p = Particle(f, B, 1, every=2, c1=0, c2=1.0, w=0)
-    d0 = np.abs(same_origin(f.model.u(), f.ref, f.model.uhkl, True) - f.ref).sum()
+    V = Variants(f.model)
+    far = lambda: np.abs(V.align(f.model.u(), f.ref) - f.ref).sum()
+    d0 = far()
     f.epoch = 2
     p(f)
-    assert p.moves == 1 and np.abs(same_origin(f.model.u(), f.ref, f.model.uhkl, True) - f.ref).sum() < d0
+    assert p.moves == 1 and far() < d0
     assert set(A.all()) == {0, 1}
 
 
-def test_origin_does_not_matter_for_the_swarm():
+def test_variants():
     F = cr.Frame(cr.mgo(), (0, 0, 1), (2, 0, 0))
-    h = cr.reflections(F, 1.5)[1:]
-    u = F.crystal.ug(h, 2e5)
-    assert np.allclose(same_origin(u * (-1.0) ** (h[:, 0] * 1), u, h, True), u)
-    v = same_origin(np.conj(u * np.exp(2j * np.pi * (h @ [.013, .021, 0]))), u, h, False)
-    assert np.abs(v - u).max() < 1e-3 * np.abs(u).max()
+    mod = lambda **k: LarbedModel(F, [[0, 0], [5, 3]], ModelOptions(gmax=1.0, selection="coupling", **k))
+    m = mod(centro=True)
+    V, u = Variants(m), F.crystal.ug(m.uhkl, 2e5)
+    I = lambda v: (setattr(m.x, "data", torch.as_tensor(np.c_[(v / m.env).real, (v / m.env).imag], dtype=torch.float32)),
+                   m.simulate())[1]
+    for s in V.origins:                                                        # other origin: exactly the same intensities
+        assert np.allclose(V.align(s * u, u), u) and np.allclose(I(s * u), I(u), atol=2e-6)
+    assert np.allclose(V.align(-u, u), u)
+    m = mod(centro=False)
+    v = Variants(m).align(np.conj(u * np.exp(2j * np.pi * (m.uhkl @ [.013, .021, 0]))), u)
+    assert np.abs(v - u).max() < 2e-3 * np.abs(u).max()
+    # layers: reversed signs and the inversion centre between the layers
+    f = frame()
+    L = ly.LayerModel(f, tilts(40, 40.0), options())
+    V, u = Variants(L), f.crystal.ug(L.uhkl, E)
+    near = V.near(u)
+    assert len(near) == 4 and np.allclose(near[0], u) and all(np.allclose(V.align(x, u), u) for x in near)
 
 
 def test_swarm_with_the_beam_model():

@@ -8,9 +8,9 @@ towards the best point that some of the others have met,
 
     v <- w v + c1 r1 (own best - x) + c2 r2 (best of the informants - x),    x <- x + v,
 
-with random numbers r1, r2 for every structure factor; v starts as the way of the last gradient steps.  Solutions that
-differ only in the choice of the origin (or in the hand) are brought together before.  In the last part of the fit the
-particles are left alone.
+with random numbers r1, r2 for every structure factor; v starts as the way since the last displacement.  Variants of the
+same solution (other origin, all signs reversed, ...) are brought together before.  In the last part of the fit the
+particles refine the best solutions and all their variants, each on its own.
 
 The particles exchange their best points through a Board: in memory, or in a folder, so that the jobs of a cluster
 take part at their own pace."""
@@ -57,22 +57,48 @@ class Board:
         return out
 
 
-def same_origin(u, ref, hkl, centro, groups=None):
-    """u with the origin (and the hand) that brings it closest to ref; both describe the same intensities."""
-    hkl = np.asarray(hkl)
-    if centro:
-        best, out = -np.inf, u
-        for m in itertools.product((0, 1), repeat=3):                           # origin at another inversion centre
-            s = (-1.0) ** (hkl @ np.array(m))
-            if groups is not None and not groups(m):
-                continue
-            c = float((s * u * np.conj(ref)).real.sum())
-            if c > best + 1e-12 * abs(best):
-                best, out = c, s * u
-        return out
-    from .fit import align_origin
-    c = [align_origin(v, ref, hkl, None) for v in (u, np.conj(u))]
-    return max(c, key=lambda q: q[1])[0]
+class Variants:
+    """Structure factors that give the same or almost the same intensities as U.
+
+    exact: another origin (beam model).  near: the sign of all U reversed, the inverted structure, and, in the layer
+    model, the origin in the other inversion centres.  A thin specimen hardly tells them apart, so a fit can end in any
+    of them; only the misfit after some more epochs decides."""
+
+    def __init__(self, model):
+        self.hkl, self.centro, self.e = np.asarray(model.uhkl), model.opt.centro, model.env
+        S = [np.ones(len(self.hkl))]
+        layers = hasattr(model, "t_idx")
+        if self.centro:
+            for m in itertools.product((0, 1), repeat=3):
+                h = (model.H if layers else self.hkl) @ np.array(m) % 2
+                if layers:                                                       # equivalent reflections have to stay equal
+                    i = model.t_idx.cpu().numpy()
+                    v = np.zeros(len(self.hkl), int)
+                    v[i] = h
+                    if (v[i] != h).any():
+                        continue
+                    h = v
+                s = (-1.0) ** h
+                if not any(np.array_equal(s, q) or (layers and np.array_equal(s, -q)) for q in S):
+                    S.append(s)
+        self.origins = S
+        self.layers = layers
+
+    def near(self, u):
+        """The variants that have to be tried, u itself first."""
+        if self.centro:
+            return [g * s * u for s in (self.origins if self.layers else self.origins[:1]) for g in (1, -1)]
+        return [u, np.conj(u), -u, -np.conj(u)]
+
+    def align(self, u, ref):
+        """The variant of u (origin and all) that is closest to ref."""
+        e = self.e
+        if self.centro:
+            c = [g * s * u for s in self.origins for g in (1, -1)]
+            return max(c, key=lambda v: float((v * np.conj(ref) / e ** 2).real.sum()))
+        from .fit import align_origin
+        c = [align_origin(v / e, ref / e, self.hkl, None) for v in self.near(u)]
+        return max(c, key=lambda q: q[1])[0] * e
 
 
 class Particle:
@@ -82,59 +108,57 @@ class Particle:
         self.f, self.board, self.k, self.every, self.until = fit, board, number, max(2, every), until
         self.w, self.c1, self.c2, self.informants, self.log = w, c1, c2, informants, log
         self.rng = np.random.default_rng([fit.o.seed, number, 77])
-        self.best, self.last, self.moves = None, None, 0
-        own = board.all().get(number)                                           # continued after an interruption
-        if own:
-            self.best = own
+        self.var = Variants(fit.model)
+        self.best, self.last, self.moves = board.all().get(number), None, 0       # best: continued after an interruption
+        self.settled = fit.epoch >= until * fit.o.epochs
 
     def x(self, u):
         return u / self.f.model.env
 
-    def _align(self, u, ref):
-        m = self.f.model
-        ok = None
-        if hasattr(m, "t_idx") and m.opt.centro:                                # layers: keeps equivalent reflections equal
-            idx, H = m.t_idx.cpu().numpy(), m.H
-
-            def ok(v):
-                s = (H @ np.array(v)) % 2
-                lo, hi = np.full(len(m.uhkl), 9), np.full(len(m.uhkl), -9)
-                np.minimum.at(lo, idx, s)
-                np.maximum.at(hi, idx, s)
-                return (lo == hi).all()
-        e = m.env
-        return same_origin(u / e, ref / e, m.uhkl, m.opt.centro, ok) * e
-
     def __call__(self, fit):
-        n = self.f.o.epochs
-        if fit.epoch % self.every and fit.epoch != n:
+        n = fit.o.epochs
+        if self.settled or (fit.epoch % self.every and fit.epoch < self.until * n):
             return
         L, u = fit.evaluate(), fit.model.u()
         if self.best is None or L < self.best[0]:
             self.best = (L, u.copy())
             self.board.put(self.k, L, u, fit.epoch)
+        seen = {k: v for k, v in self.board.all().items() if v[1].shape == u.shape}
         if fit.epoch >= self.until * n:
+            self.settle(fit, seen)
             return
-        others = {k: v for k, v in self.board.all().items() if k != self.k and v[1].shape == u.shape}
+        others = [k for k in sorted(seen) if k != self.k]
         if not others:
             self.last = u
             return
-        ks = self.rng.permutation(sorted(others))[:self.informants]
-        kb = min(ks, key=lambda k: others[k][0])
-        lead = others[kb] if others[kb][0] < self.best[0] else self.best
+        ks = self.rng.permutation(others)[:self.informants]
+        kb = min(ks, key=lambda k: seen[k][0])
+        lead = seen[kb] if seen[kb][0] < self.best[0] else self.best
         x, r1, r2 = self.x(u), self.rng.uniform(size=len(u)), self.rng.uniform(size=len(u))
-        v = self.w * (x - self.x(self._align(self.last, u))) if self.last is not None else 0.0
-        v = v + self.c1 * r1 * (self.x(self._align(self.best[1], u)) - x) + self.c2 * r2 * (
-            self.x(self._align(lead[1], u)) - x)
-        lim = np.abs(v) > 1.5
-        v = np.where(lim, 1.5 * v / np.maximum(np.abs(v), 1e-12), v)
-        new = (x + v) * self.f.model.env
+        to = lambda p: self.x(self.var.align(p, u)) - x
+        v = self.c1 * r1 * to(self.best[1]) + self.c2 * r2 * to(lead[1])
+        if self.last is not None:
+            v = v - self.w * to(self.last)
+        v = np.where(np.abs(v) > 1.5, 1.5 * v / np.maximum(np.abs(v), 1e-12), v)
+        new = (x + v) * fit.model.env
         fit.set_u(new)
         fit.forget()                                                             # momentum of the old place
         self.last, self.moves = new, self.moves + 1
         if self.log:
             self.log(f"epoch {fit.epoch}: misfit {L:.3f}, own best {self.best[0]:.3f}, informant {kb}: "
-                     f"{others[kb][0]:.3f}; moved by {np.sqrt(np.mean(np.abs(v) ** 2)):.2f}")
+                     f"{seen[kb][0]:.3f}; moved by {np.sqrt(np.mean(np.abs(v) ** 2)):.2f}")
+
+    def settle(self, fit, seen):
+        """End of the swarm: the particles share the best solutions and their variants among themselves and refine them."""
+        self.settled = True
+        m = len(self.var.near(self.best[1]))
+        order = sorted(seen, key=lambda k: seen[k][0])
+        lead, j = order[min(self.k // m, len(order) - 1)], self.k % m
+        fit.set_u(self.var.near(seen[lead][1])[j])
+        fit.forget()
+        if self.log:
+            self.log(f"epoch {fit.epoch}: refines variant {j + 1} of {m} of the solution of particle {lead} "
+                     f"(misfit {seen[lead][0]:.3f})")
 
 
 def run_many(make, starts, epochs, swarm=False, progress=None, stop=None, block=5, **options):

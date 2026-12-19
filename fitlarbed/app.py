@@ -883,7 +883,8 @@ class App:
                             self.m_centro])]),
             W.HTML("<small><b>several starts</b>: <i>independent</i> fits, the one with the lowest misfit is shown; or a "
                    "<i>particle swarm</i>: for the first 60 % of the epochs, every start is drawn again and again towards its "
-                   "own best point and towards the best of three others.</small>"),
+                   "own best point and towards the best of three others; then they refine the best solutions and their "
+                   "variants (other origin, reversed signs).</small>"),
             W.HBox([W.HTML("<b>Uneven specimen</b>: the beam moves over it during the scan &nbsp;"), self.m_ftilt,
                     self.m_fthick, self.m_ftwin, self.m_fbend]),
             W.HTML("<small>These quantities become smooth maps over the beam tilt (splines), fitted with the structure "
