@@ -23,6 +23,7 @@ import numpy as np
 
 from . import _clib
 from . import crystal as cr
+from .files import replace
 
 
 @dataclass
@@ -173,7 +174,7 @@ def _job(a):
         W.append(s.far_field(w))
     with open(fn + ".part", "wb") as f:
         np.save(f, np.array(W))
-    os.replace(fn + ".part", fn)
+    replace(fn + ".part", fn)
     print(f"{fn}: {time.time() - t0:.0f} s, exit amplitude at the edge (max over tilts) {max(edge):.3f}", flush=True)
     return fn
 

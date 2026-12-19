@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass, field
 import numpy as np
 
 from . import crystal as cr
+from .files import load_npz
 
 
 # ------------------------------------------------------------------------------------------------ direct beam
@@ -397,8 +398,8 @@ class Intensities:
     @classmethod
     def load(cls, path):
         import json
-        z = np.load(path, allow_pickle=False)
-        g = lambda k: z[k] if k in z.files else None
+        z = load_npz(path)
+        g = z.get
         return cls(z["hkl"], z["tilts"], z["I"], z["sigma"], z["valid"], g("bg"), g("raw"), json.loads(str(z["meta"])))
 
 

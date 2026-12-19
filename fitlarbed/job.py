@@ -27,6 +27,7 @@ from dataclasses import asdict
 import numpy as np
 
 from . import crystal as cr
+from .files import load_npz, replace
 
 SLURM_DEFAULTS = dict(partition="gpu_a100", account="", gres="gpu:1", cpus=8, mem="32G", time_fit="04:00:00",
                       time_extract="02:00:00", partition_extract="", max_parallel=4, modules="", email="",
@@ -237,7 +238,7 @@ def run_extract(c, log=print):
     for n in st.notes:
         log(n)
     r.save(out + ".part.npz")
-    os.replace(out + ".part.npz", out)
+    replace(out + ".part.npz", out)
     push(c, [out], log=log)
 
 
@@ -301,7 +302,7 @@ def collect(run_dirs):
     for d in run_dirs:
         p = os.path.join(d, "fit.npz")
         if os.path.exists(p):
-            z = np.load(p, allow_pickle=False)
+            z = load_npz(p)
             h = z["history"]
             out.append(dict(name=os.path.basename(os.path.normpath(d)), meta=json.loads(str(z["meta"])), z=z,
                             chi2=float(h[-1, 0]), R=float(h[-1, 1]), epochs=len(h)))

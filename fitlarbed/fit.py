@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from . import crystal as cr
+from .files import load_npz, replace
 from .model import LarbedModel, ModelOptions
 
 
@@ -361,12 +362,12 @@ class Fit:
         st["p_log_bg"] = self.log_bg.detach().cpu().numpy()
         tmp = str(path) + ".part.npz"
         np.savez_compressed(tmp, meta=json.dumps(meta), **r, **st)
-        os.replace(tmp, path)
+        replace(tmp, path)
         torch.save(self.opt.state_dict(), str(path) + ".opt")
 
     def restore(self, path):
         """Continue from a checkpoint written by save (same data and options)."""
-        z = np.load(path, allow_pickle=False)
+        z = load_npz(path)
         meta = json.loads(str(z["meta"]))
         if z["hkl"].shape != self.model.uhkl.shape or (z["hkl"] != self.model.uhkl).any():
             raise ValueError("the checkpoint belongs to another set of reflections")

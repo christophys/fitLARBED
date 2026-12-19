@@ -23,6 +23,7 @@ from . import crystal as cr
 from . import extract as ex
 from . import job as jb
 from . import pipeline as pl
+from .files import load_npz
 from .io import LarbedData, tilt_step
 from .nomad import NomadClient, NomadError, RemoteFile
 
@@ -851,7 +852,7 @@ class App:
         f.run(progress=lambda q, t: self.task.progress(q, t), stop=self.task.stop, every=2)
         p = os.path.join(self.work_dir, "fit.npz")
         f.save(p)
-        z = np.load(p, allow_pickle=False)
+        z = load_npz(p)
         r = dict(name="fit", z=z, meta=json.loads(str(z["meta"])))
         self._show(self.i_fit, jb.figure([r], self.frame()))
         self._say(self.s_fit, f"epoch {f.epoch}: misfit {f.history[-1][0]:.3f}, R {100 * f.history[-1][1]:.1f} %, mean "
