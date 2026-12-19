@@ -43,7 +43,9 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
     ("strong, weak", "Limits of the chosen criterion. <b>Strong</b> beams are coupled exactly; the time grows with the square to "
                      "the cube of their number. <b>Weak</b> beams enter as a perturbation, at little cost. A larger limit for |s| and "
                      "|s|/λ|U| means more beams, a larger limit for the intensity means fewer."),
-    ("show, pattern", "The beams of one pattern, or all that are selected anywhere in the scan."),
+    ("show, pattern number, map", "The beams of one pattern, or all that are selected anywhere in the scan. Click on a tilt in the map to "
+                                  "select its pattern. Pink: what is shown, all tilts for the whole scan. The highlighted tilt is also the "
+                                  "one for which the Ewald sphere is drawn."),
     ("direction of the cut", "Direction in the pattern of the side view. The arrows turn it by 1°. <i>along the shortest "
                              "reflections</i> chooses it automatically."),
     ("the drawing", "Solid line: Ewald sphere; dotted: at both ends of the scan; shaded: where a reflection counts as strong (blue) "

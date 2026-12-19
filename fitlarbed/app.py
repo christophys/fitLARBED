@@ -26,6 +26,7 @@ from . import pipeline as pl
 from .files import load_npz
 from .io import LarbedData, tilt_step
 from .nomad import NOMAD_URLS, NomadClient, NomadError, RemoteFile
+from .tiltmap import TiltMap
 
 S = {"description_width": "150px"}
 BLUE, ORANGE, GREY = "#257de0", "#f47230", "#9c9c9c"
@@ -486,6 +487,7 @@ class App:
         self.data, self.sources, self.state, self.inten, self.fit = data, sources, None, None, None
         self._say(self.s_data, data.summary())
         self.log(data.summary())
+        self._tilts_changed()
         self._show_pattern()
 
     def _show_pattern(self, lattice=None):
@@ -734,10 +736,12 @@ class App:
         self.inten.meta["specimen"] = dict(crystal=c.to_dict(), zone=self.w_zone.value, g1=self.w_g1.value,
                                            g2=self.w_g2.value)
         self.inten.save(os.path.join(self.work_dir, "intensities.npz"))
+        self._tilts_changed()
 
     def _use(self, q, where="", specimen=None):
         """Continue with intensities that were extracted before."""
         self.inten, self.state, self.fit = q, None, None
+        self._tilts_changed()
         sp = q.meta.get("specimen") or specimen
         self.w_mode.value = "2d" if not q.meta.get("frame") else "film" if q.meta.get("rods") else "crystal"
         if sp:
@@ -901,8 +905,12 @@ class App:
         self.m_gdata = _num(0.0, "compare |g| ≤ (0: all)")
         self.s_fit, self.i_fit, self.i_cmp, self.i_stack = W.HTML(), self._image(), self._image(), self._image()
         self.e_show = dd([("the whole scan", "scan"), ("one pattern", "one")], "scan", "show")
-        self.e_n = W.IntSlider(value=0, min=0, max=0, description="pattern", continuous_update=False, style=S,
-                               layout=_lay("420px"))
+        self.e_n = W.BoundedIntText(value=0, min=0, max=0, description="pattern number", style=S, layout=_lay())
+        self.e_map = TiltMap() if TiltMap is not None else None
+        if self.e_map is not None:
+            self.e_map.observe(self._picked, "picked")
+            self.e_n.observe(lambda c: setattr(self.e_map, "sel", c["new"]), "value")
+            self.e_show.observe(lambda c: setattr(self.e_map, "whole", c["new"] == "scan"), "value")
         self.e_az = W.FloatSlider(value=0, min=-90, max=90, step=1, description="direction of the cut (°)", readout_format=".0f",
                                   continuous_update=False, style=S, layout=_lay("420px"))
         self.e_auto = W.Checkbox(value=True, description="along the shortest reflections", indent=False)
@@ -936,9 +944,10 @@ class App:
             W.HTML("<b>Which beams take part</b>"),
             W.HBox([W.VBox([self.m_kind, self.m_gmax, self.m_sel]),
                     W.VBox([self.m_cs, self.m_cw, self.m_i1, self.m_i2, self.m_s1, self.m_s2]),
-                    W.VBox([self.e_show, W.HBox([self.e_n, *self._arrows(self.e_n)]),
+                    W.VBox([self.e_show, self.e_n,
                             W.HBox([self.e_az, *self._arrows(self.e_az, -90, 90)]), self.e_auto,
-                            self._button("show the Ewald sphere", self._ewald, self.s_ew, "globe", thread=False)])]),
+                            self._button("show the Ewald sphere", self._ewald, self.s_ew, "globe", thread=False)]),
+                    *([self.e_map] if self.e_map is not None else [])], layout=W.Layout(flex_flow="row wrap")),
             self.box_layers, self.s_ew, self.i_ew,
             W.HTML("<b>Model and fit</b>"),
             W.HBox([W.VBox([self.m_start, self.m_nstart, self.m_search, self.m_epochs, self.m_lr, self.m_kin, self.m_gdata]),
@@ -1013,11 +1022,29 @@ class App:
             t = "this crystal has no inversion centre at the origin: " + ("remove the tick" if on else "leave this off")
         self.s_centro.value = f"<small style='color:{'#b00020' if on and not ok else '#555'}'>{t}</small>"
 
+    def _tilts_changed(self):
+        """Other data: their tilts in the map of tab 3."""
+        t = self.inten.tilts if self.inten is not None else self.data.tilts if self.data is not None else None
+        if t is None:
+            return
+        self.e_n.max = len(t) - 1                                              # cuts the value if necessary
+        if self.e_map is not None:
+            self.e_map.set_tilts(t)
+
+    def _picked(self, c):
+        """A click in the map selects this pattern."""
+        i = int(c["new"][0])
+        if not 0 <= i <= self.e_n.max:
+            return
+        moving, self._moving = self._moving, True                              # one new drawing, not two
+        self.e_n.value, self.e_show.value = i, "one"
+        self._moving = moving
+        self._ewald_changed()
+
     def _ewald(self):
         """Ewald sphere from the side and from above, with the role of every reflection."""
         from .views import ewald_figure
         t = self.inten.tilts if self.inten is not None else self._need(self.data, "open data or intensities first").tilts
-        self.e_n.max = len(t) - 1
         n = self.e_n.value if self.e_show.value == "one" else None
         mo = self.options()[0]
         if mo.selection == "data" and self.inten is None:

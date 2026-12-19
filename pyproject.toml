@@ -14,11 +14,11 @@ authors = [{ name = "Christoph T. Koch" }]
 dependencies = ["numpy", "scipy", "h5py", "matplotlib", "torch", "paramiko>=3"]
 
 [project.optional-dependencies]
-app = ["ipywidgets>=8", "ase"]
+app = ["ipywidgets>=8", "ipyvue>=1.10", "ase"]
 web = ["ipywidgets>=8", "ase", "solara==1.58.2", "solara-assets==1.58.2"]
 nomad = ["ipywidgets>=8", "ase", "solara==1.58.2", "solara-assets==1.58.2", "httpx", "websockets"]
 simulate = ["abtem>=1.0.11; python_version >= '3.11'", "pyfftw"]
-dev = ["pytest", "ipywidgets>=8"]
+dev = ["pytest", "ipywidgets>=8", "ipyvue>=1.10"]
 
 [project.urls]
 Repository = "https://github.com/christophys/fitLARBED"

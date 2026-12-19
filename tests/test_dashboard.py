@@ -101,3 +101,23 @@ def test_owner_of_the_project(tmp_path):
     a._owner_thread.join(10)
     assert (a.h_acc.value, a.h_mail.value, a.h_user.value) == ("other", "", "mine")
     assert "only to the owner" in a.s_owner.value
+
+
+def test_pattern_is_selected_in_the_map(tmp_path):
+    a = App(work_dir=str(tmp_path))
+    q = intensities()
+    a._use(q)
+    m = a.e_map
+    assert m.whole and len(m.pts) == len(q.tilts) and a.e_n.max == len(q.tilts) - 1
+    p, t = np.array(m.pts), q.tilts
+    assert np.corrcoef(p[:, 0], t[:, 0])[0, 1] > .999 and np.corrcoef(p[:, 1], t[:, 1])[0, 1] < -.999      # y upwards
+    assert abs(np.ptp(p[:, 0]) / np.ptp(t[:, 0]) - np.ptp(p[:, 1]) / np.ptp(t[:, 1])) < .1                # same scale
+    a._ewald()
+    old = a.i_ew.value
+    m.picked = [7, 1]                                                              # what a click sends
+    assert a.e_show.value == "one" and a.e_n.value == 7 == m.sel and not m.whole and a.i_ew.value != old
+    assert f"{t[7][0]:.1f}, {t[7][1]:.1f} mrad" in a.s_ew.value
+    a.e_n.value = 3
+    assert m.sel == 3
+    a.e_show.value = "scan"
+    assert m.whole
