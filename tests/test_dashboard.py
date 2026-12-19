@@ -121,3 +121,13 @@ def test_pattern_is_selected_in_the_map(tmp_path):
     assert m.sel == 3
     a.e_show.value = "scan"
     assert m.whole
+
+
+def test_unknown_owner_is_no_problem(tmp_path):
+    nomad = MockNomad()
+    nomad.owner = None
+    a = App(work_dir=str(tmp_path))
+    a.w_url.value, a.w_token.value, a.w_upload.value = nomad.url, TOKEN, "U1"
+    a.tabs.selected_index = 3
+    a._owner_thread.join(10)
+    assert a.s_owner.value == a.logbox.value == a.h_acc.value == a.h_mail.value == ""

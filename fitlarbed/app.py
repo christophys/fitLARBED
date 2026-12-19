@@ -1271,9 +1271,9 @@ class App:
         def ask():
             try:
                 o = NomadClient(key[0], key[1], timeout=20).owner(key[2])
-            except Exception as e:  # noqa: BLE001
-                self._owner_key = None                                           # asked again next time
-                return self._say(self.s_owner, f"owner of the project not available ({e})", False)
+            except Exception:  # noqa: BLE001
+                self._owner_key, self.s_owner.value = None, ""                    # only a convenience: no message
+                return
             old, self._owner = getattr(self, "_owner", {}), dict(account=o["username"], user=o["username"], mail=o["email"])
             for k, w in (("account", self.h_acc), ("user", self.h_user), ("mail", self.h_mail)):
                 if not w.value.strip() or w.value == old.get(k):                 # never over something entered by hand
