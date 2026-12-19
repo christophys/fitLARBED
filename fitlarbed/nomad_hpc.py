@@ -228,16 +228,17 @@ class Api:
 
 
 # ---------------------------------------------------------------------------------------------- download
-def download(api, upload_id, path, dest, chunk_mb=DEFAULT_CHUNK_MB, size=None, progress=None):
-    """One raw file in chunks to ``dest``; resumable (``dest.partial``); skipped if ``dest`` is complete."""
+def download(api, upload_id, path, dest, chunk_mb=DEFAULT_CHUNK_MB, size=None, progress=None, fresh=False):
+    """One raw file in chunks to ``dest``; resumable (``dest.partial``); skipped if ``dest`` is complete (has the right
+    size), unless fresh."""
     size = api.stat(upload_id, path) if size is None else size
     if size is None:
         raise TransferError("%s is not a file of upload %s" % (path, upload_id))
-    if os.path.isfile(dest) and os.path.getsize(dest) == size:
+    if os.path.isfile(dest) and os.path.getsize(dest) == size and not fresh:
         return dest
     os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     part = dest + ".partial"
-    done = os.path.getsize(part) if os.path.isfile(part) else 0
+    done = os.path.getsize(part) if os.path.isfile(part) and not fresh else 0
     if done > size:
         done = 0
     step = max(1 << 16, int(float(chunk_mb) * (1 << 20)))
@@ -260,7 +261,8 @@ def download(api, upload_id, path, dest, chunk_mb=DEFAULT_CHUNK_MB, size=None, p
 
 
 def fetch_folder(api, upload_id, folder, dest, chunk_mb=DEFAULT_CHUNK_MB, progress=None, skip=()):
-    """All files of a NOMAD folder into ``dest`` (parts joined again).  Returns the local paths."""
+    """All files of a NOMAD folder into ``dest`` (parts joined again).  Returns the local paths.  Files up to 4 MB
+    (settings, scripts, code) are always fetched: they may have changed without a change of their size."""
     files = [(rel, size) for rel, size in api.walk(upload_id, folder)
              if not any(rel == s or rel.startswith(s.rstrip("/") + "/") for s in skip)]
     got, done_parts = [], set()
@@ -279,7 +281,7 @@ def fetch_folder(api, upload_id, folder, dest, chunk_mb=DEFAULT_CHUNK_MB, progre
         if rel.endswith(MANIFEST) or rel in done_parts:
             continue
         local = os.path.join(dest, *rel.split("/"))
-        download(api, upload_id, folder.strip("/") + "/" + rel, local, chunk_mb, size, progress)
+        download(api, upload_id, folder.strip("/") + "/" + rel, local, chunk_mb, size, progress, (size or 0) <= 4 << 20)
         got.append(local)
     for m in [g for g in got if g.endswith(MANIFEST)]:
         join_parts(m)
@@ -418,6 +420,7 @@ if [ ! -x "$VENV/bin/python" ]; then "$PY" -m venv "$VENV"; fi
 source "$VENV/bin/activate"
 python -c "import numpy, scipy, h5py, matplotlib, torch" 2>/dev/null || \
     pip install --quiet --upgrade pip numpy scipy h5py matplotlib {torch}
+sed -i 's/\r$//' ./*.sh ./*.slurm              # line ends of Windows
 chmod +x submit.sh
 ./submit.sh
 echo "fitlarbed: submitted; results go to NOMAD upload $UPLOAD, folder $FOLDER/results"

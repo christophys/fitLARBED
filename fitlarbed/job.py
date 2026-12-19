@@ -27,7 +27,7 @@ from dataclasses import asdict
 import numpy as np
 
 from . import crystal as cr
-from .files import load_npz, replace
+from .files import load_npz, replace, write_text
 
 SLURM_DEFAULTS = dict(partition="gpu_a100", account="", gres="gpu:1", cpus=8, mem="32G", time_fit="04:00:00",
                       time_extract="02:00:00", partition_extract="", max_parallel=4, modules="", email="",
@@ -123,8 +123,8 @@ def export(job_dir, cfg, intensities=None):
         if not re.fullmatch(r"[A-Za-z0-9_\-./:~,@=+ ]*", str(v)):
             raise ValueError(f"cluster setting {k}: special characters are not allowed")
     os.makedirs(job_dir, exist_ok=True)
-    with open(os.path.join(job_dir, "config.json"), "w") as f:
-        json.dump({k: v for k, v in cfg.items() if not k.startswith("_")}, f, indent=1)
+    write_text(os.path.join(job_dir, "config.json"), json.dumps({k: v for k, v in cfg.items() if not k.startswith("_")},
+                                                                indent=1))
     src, code = os.path.dirname(os.path.abspath(__file__)), os.path.join(job_dir, "code", "fitlarbed")
     if os.path.isdir(code):
         shutil.rmtree(code)
@@ -144,10 +144,8 @@ def export(job_dir, cfg, intensities=None):
             ("extract.slurm", "_extract", s["time_extract"], cpu, "python -m fitlarbed.job extract config.json"),
             ("fit.slurm", "_fit", s["time_fit"], gpu, "srun python -m fitlarbed.job fit config.json"),
             ("report.slurm", "_report", "00:20:00", cpu + mail, "python -m fitlarbed.job report config.json")):
-        with open(os.path.join(job_dir, fn), "w") as f:
-            f.write(HEAD.format(suffix=suffix, time=t, lines=lines, **h) + cmd + "\n")
-    with open(os.path.join(job_dir, "submit.sh"), "w") as f:
-        f.write(SUBMIT.format(venv=venv, max_parallel=int(s["max_parallel"])))
+        write_text(os.path.join(job_dir, fn), HEAD.format(suffix=suffix, time=t, lines=lines, **h) + cmd + "\n")
+    write_text(os.path.join(job_dir, "submit.sh"), SUBMIT.format(venv=venv, max_parallel=int(s["max_parallel"])))
     os.chmod(os.path.join(job_dir, "submit.sh"), 0o755)
     return job_dir
 

@@ -13,6 +13,12 @@ def load_npz(path):
         return {k: z[k] for k in z.files}
 
 
+def write_text(path, text):
+    """Text with Unix line ends on every system: bash and sbatch on the cluster do not accept those of Windows."""
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
 def replace(tmp, path, seconds=5.0):
     """os.replace; waits a little if another program (virus scanner, OneDrive, backup) holds the file."""
     t0, delay = time.time(), 0.05
