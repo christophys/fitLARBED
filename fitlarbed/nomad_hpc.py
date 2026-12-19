@@ -415,11 +415,62 @@ open("nomad_hpc.py", "wb").write(urllib.request.urlopen(req, timeout=600).read()
 PYEOF
 "$PY" nomad_hpc.py fetch-job --api "$API" --upload "$UPLOAD" --folder "$FOLDER" --dest . --chunk-mb "$CHUNK_MB"
 "$PY" nomad_hpc.py fetch-data --api "$API" --upload "$UPLOAD" --dest "$BASE/_data" --chunk-mb "$CHUNK_MB"
-VENV={venv}
-if [ ! -x "$VENV/bin/python" ]; then "$PY" -m venv "$VENV"; fi
-source "$VENV/bin/activate"
-python -c "import numpy, scipy, h5py, matplotlib, torch" 2>/dev/null || \
-    pip install --quiet --upgrade pip numpy scipy h5py matplotlib {torch}
+VENV="{venv}"
+good() {{ "$1" -c 'import sys; sys.exit(not (3, 10) <= sys.version_info[:2] <= (3, 13))' 2>/dev/null; }}
+if [ -e "$VENV/bin/python" ] && ! good "$VENV/bin/python"; then
+  OLD="$VENV.old.$(date +%Y%m%d%H%M%S)"
+  echo "fitlarbed: the Python environment is too old ($("$VENV/bin/python" --version 2>&1)); moved to $OLD"
+  mv "$VENV" "$OLD"
+fi
+if [ ! -x "$VENV/bin/python" ]; then
+  NEW=""
+  for c in python3.12 python3.11 python3.13 python3.10 python3; do
+    if command -v "$c" >/dev/null && good "$c" && "$c" -c 'import venv, ensurepip' 2>/dev/null; then
+      NEW=$(command -v "$c"); break
+    fi
+  done
+  if [ -z "$NEW" ]; then                      # the system is too old: a Python of its own in the home folder
+    echo "fitlarbed: $($PY --version 2>&1) is too old, installing Python 3.12 in $BASE/_python"
+    "$PY" - "$BASE/_python" <<'PYEOF' || true
+import hashlib, io, json, os, platform, sys, urllib.request, zipfile
+dest, m = sys.argv[1], platform.machine()
+try:
+    d = json.loads(urllib.request.urlopen("https://pypi.org/pypi/uv/json", timeout=60).read().decode())
+    f = [u for u in d["urls"] if u["filename"].endswith(".whl") and "linux" in u["filename"] and m in u["filename"]]
+    f.sort(key=lambda u: "musllinux_1_1" not in u["filename"])          # static: runs with every C library
+    b = urllib.request.urlopen(f[0]["url"], timeout=600).read()
+    if hashlib.sha256(b).hexdigest() != f[0]["digests"]["sha256"]:
+        raise ValueError("wrong checksum")
+    z = zipfile.ZipFile(io.BytesIO(b))
+    if not os.path.isdir(dest):
+        os.makedirs(dest)
+    uv = os.path.join(dest, "uv")
+    with open(uv, "wb") as h:
+        h.write(z.read([n for n in z.namelist() if n.endswith("/scripts/uv")][0]))
+    os.chmod(uv, 0o755)
+except Exception as e:
+    print("fitlarbed: download from pypi.org failed: %s" % e)
+PYEOF
+    export UV_PYTHON_INSTALL_DIR="$BASE/_python" UV_CACHE_DIR="$BASE/_python/cache" UV_PYTHON_PREFERENCE=only-managed
+    if [ -x "$BASE/_python/uv" ] && "$BASE/_python/uv" python install --no-bin 3.12; then
+      NEW=$("$BASE/_python/uv" python find 3.12)
+    fi
+  fi
+  if [ -z "$NEW" ] || ! good "$NEW"; then
+    echo "fitlarbed: no Python 3.10 to 3.13 found, and it could not be installed. Enter a module that provides it in tab 4"
+    echo "  (field 'modules') and store and submit the job again. Modules of this cluster:"
+    (module avail -t 2>&1 || true) | grep -i -E 'python|conda' | head -20 || true
+    exit 1
+  fi
+  echo "fitlarbed: making the Python environment $VENV with $("$NEW" --version 2>&1)"
+  "$NEW" -m venv "$VENV"
+fi
+set +u; source "$VENV/bin/activate"; set -u
+if ! python -c "import numpy, scipy, h5py, matplotlib, torch" 2>/dev/null; then
+  echo "fitlarbed: installing numpy, scipy, h5py, matplotlib and torch (several GB, takes a few minutes)"
+  python -m pip install --quiet --upgrade pip
+  python -m pip install --quiet numpy scipy h5py matplotlib {torch}
+fi
 sed -i 's/\r$//' ./*.sh ./*.slurm              # line ends of Windows
 chmod +x submit.sh
 ./submit.sh

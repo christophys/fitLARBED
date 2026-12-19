@@ -195,6 +195,9 @@ GPU yet.
    With several starts as a particle swarm, the fits inform each other while they run at the same time.
    `./submit.sh` in `~/fitlarbed_jobs/<job>` continues after a crash or time limit.
 
+The start script makes the Python environment on the cluster once. It needs Python 3.10 to 3.13; if the cluster has none, Python 3.12 is
+installed in `~/fitlarbed_jobs/_python` (with `uv`, from PyPI and GitHub). An older environment at the same place is moved aside, not deleted.
+
 The cluster uses a NOMAD token with limited lifetime: a new personal access token for uploads only (NOMAD ≥ 1.4.3), else a new
 app token, else the token entered in tab 1 if that one may not create others. You can also enter one in tab 4 (NOMAD profile menu
 > Settings > Tokens, scopes uploads:read and uploads:write). It is never stored in NOMAD, but it is part of the displayed command,

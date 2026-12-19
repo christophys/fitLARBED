@@ -41,8 +41,10 @@ HEAD = """#!/bin/bash
 #SBATCH --time={time}
 {lines}set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
+set +u
 {modules}
 source {venv}/bin/activate
+set -u
 export PYTHONPATH="$PWD/code${{PYTHONPATH:+:$PYTHONPATH}}" OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
 """
 
@@ -51,7 +53,14 @@ SUBMIT = """#!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p logs runs
+set +u
+{modules}
 source {venv}/bin/activate
+set -u
+if ! python -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+  echo "$(python --version 2>&1) in {venv} is too old: fitLARBED needs Python 3.10 or newer. Nothing was submitted."
+  exit 1
+fi
 export PYTHONPATH="$PWD/code${{PYTHONPATH:+:$PYTHONPATH}}"
 if [ -s jobs.txt ] && squeue -h -j "$(paste -sd, jobs.txt)" 2>/dev/null | grep -q .; then
   echo "jobs of this folder are still in the queue: $(paste -sd' ' jobs.txt)"; exit 0
@@ -145,7 +154,7 @@ def export(job_dir, cfg, intensities=None):
             ("fit.slurm", "_fit", s["time_fit"], gpu, "srun python -m fitlarbed.job fit config.json"),
             ("report.slurm", "_report", "00:20:00", cpu + mail, "python -m fitlarbed.job report config.json")):
         write_text(os.path.join(job_dir, fn), HEAD.format(suffix=suffix, time=t, lines=lines, **h) + cmd + "\n")
-    write_text(os.path.join(job_dir, "submit.sh"), SUBMIT.format(venv=venv, max_parallel=int(s["max_parallel"])))
+    write_text(os.path.join(job_dir, "submit.sh"), SUBMIT.format(venv=venv, modules=mods, max_parallel=int(s["max_parallel"])))
     os.chmod(os.path.join(job_dir, "submit.sh"), 0o755)
     return job_dir
 
@@ -282,6 +291,10 @@ def run_fit(c, k, log=print, device=None, epochs=None):
     log(f"{run_name(c, k)}: {f.n_obs} intensities, {len(f.model.uhkl)} structure factors, " + (
         f"{len(f.model.hk)} rods, {len(f.model.stacks)} stacks" if mo.kind == "layers" else
         f"up to {f.model.strong.shape[1]} strong + {f.model.weak.shape[1]} weak beams") + f", device {f.model.dev}")
+    if f.model.dev.type == "cpu" and os.environ.get("SLURM_JOB_ID") and c["slurm"].get("gres"):
+        import torch
+        log(f"WARNING: a GPU was requested, but torch {torch.__version__} does not find one; the fit runs on the CPU (slow). "
+            "Usual reason: this torch needs a newer GPU driver than the node has.", flush=True)
     t0, last, hook = time.time(), [time.time()], None
     if c.get("search") == "swarm" and fo.start != "structure":
         from .search import Board, Particle

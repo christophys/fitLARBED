@@ -56,3 +56,29 @@ def test_start_script_repairs_and_takes_the_newest_settings(tmp_path):
         assert r.returncode == 0 and "submitted-here\n" in r.stdout, r.stdout + r.stderr
         assert f'"seed": {seed}' in (home / "jobs" / "win" / "config.json").read_text()
         assert b"\r" not in (home / "jobs" / "win" / "fit.slurm").read_bytes()
+
+
+def test_old_python_is_refused_or_replaced(tmp_path):
+    """submit.sh sends nothing with Python 3.6; the start script makes a new environment with a suitable Python."""
+    import sys
+    c = config()
+    venv = tmp_path / "venv" / "bin"
+    c["slurm"]["venv"] = str(tmp_path / "venv")
+    d = jb.export(str(tmp_path / "job"), c)
+    venv.mkdir(parents=True)
+    (venv / "activate").write_text(f'export PATH="{venv}:$PATH"\n')
+    (venv / "python").write_text('#!/bin/bash\n[ "$1" = --version ] && echo "Python 3.6.8"\n[ "$1" = --version ]\n')
+    (venv / "python").chmod(0o755)
+    r = subprocess.run(["bash", os.path.join(d, "submit.sh")], capture_output=True, text=True)
+    assert r.returncode == 1 and "Python 3.6.8" in r.stdout and "Nothing was submitted" in r.stdout, r.stdout + r.stderr
+    s = nh.bootstrap_script("win", "https://n", "U", "f", "t", venv=str(tmp_path / "venv"), base=str(tmp_path / "jobs"))
+    s = s[s.index('VENV="'):s.index('set +u; source "$VENV')]                        # only the part that makes the environment
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "python3.12").write_text(f'#!/bin/bash\nexec {sys.executable} "$@"\n')
+    (b / "python3.12").chmod(0o755)
+    r = subprocess.run(["bash", "-c", "set -euo pipefail; PY=python3\n" + s], capture_output=True, text=True,
+                       env=dict(os.environ, PATH=f"{b}:{os.environ['PATH']}"))
+    assert r.returncode == 0 and "too old" in r.stdout, r.stdout + r.stderr
+    v = subprocess.run([str(venv / "python"), "-c", "import sys; print(sys.version_info >= (3, 10))"], capture_output=True, text=True)
+    assert v.stdout.strip() == "True" and len(list(tmp_path.glob("venv.old.*"))) == 1
