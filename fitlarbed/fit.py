@@ -29,7 +29,8 @@ class FitOptions:
     s_data: float = 0.0               # only |s_g| <= s_data (0: all)
     use_000: bool = False             # compare the direct beam, too (not if it is saturated)
     prior: float = 1e-3               # weight of sum |U/U_expected|^2 (Wilson prior)
-    start: str = "kinematic"          # structure | kinematic | patterson (kinematic, zero phases) | random
+    start: str = "kinematic"          # structure | disturbed (by up to 40 %) | kinematic |
+                                      # patterson (kinematic, zero phases) | random
     refine_thickness: bool = True
     refine_offset: bool = True
     refine_tilt_map: bool = False     # 2 x 2 map of the tilts (rotation, scales, shear)
@@ -135,9 +136,10 @@ def compare(u, ref, hkl, frame, edges=(0.0, 0.3, 0.5, 0.7, 1.0, 1.4, 2.0, 3.0)):
 class Fit:
     """Fit of a :class:`model.LarbedModel` to intensities (:class:`extract.Intensities`)."""
 
-    def __init__(self, frame, inten, mopt: ModelOptions, fopt: FitOptions, thickness, device=None):
+    def __init__(self, frame, inten, mopt: ModelOptions, fopt: FitOptions, thickness, device=None, selection_data=None):
         self.frame, self.o, self.inten = frame, fopt, inten
-        self.model = LarbedModel(frame, inten.tilts, mopt, device=device, thickness=thickness)
+        self.model = LarbedModel(frame, inten.tilts, mopt, device=device, thickness=thickness,
+                                 data=selection_data or inten)
         m, dev = self.model, self.model.dev
         look = {tuple(h): j for j, h in enumerate(inten.hkl)}
         col = np.array([look.get(tuple(h), -1) for h in m.hkl])
@@ -192,6 +194,8 @@ class Fit:
             u0 = kinematic_start(m, I, use, rng, mopt.centro)
             if fopt.start == "patterson":
                 u0 = np.abs(u0) + 0j
+        elif fopt.start == "disturbed":
+            u0 = frame.crystal.ug(m.uhkl, mopt.energy_eV) * rng.uniform(.6, 1.4, len(m.uhkl))
         else:
             ph = rng.integers(0, 2, len(m.env)) * np.pi if mopt.centro else rng.uniform(0, 2 * np.pi, len(m.env))
             u0 = m.env * np.exp(1j * ph)
@@ -291,6 +295,26 @@ class Fit:
                 r = r + ((m.f_D @ f / unit) ** 2).sum() + 1e-2 * ((f / (3 * unit)) ** 2).sum()
         return r / len(m.f_B.T) * 1e-1
 
+    def evaluate(self, patterns=None):
+        """Misfit of the same patterns every time, without changing anything (comparison of starts)."""
+        P, chunk = len(self.I), self.model.opt.chunk
+        p = np.arange(0, P, max(1, P // 250)) if patterns is None else np.asarray(patterns)
+        kin, self.kin, sums = self.kin, None, [0.0] * 4
+        try:
+            with torch.no_grad():
+                if self.o.scale != "pattern" and not self.s:
+                    Im = torch.cat([self.model.intensities(p[c:c + chunk]) for c in range(0, len(p), chunk)])
+                    self.s = float((self.w[p] * self.I[p] * Im).sum() / (self.w[p] * Im * Im).sum().clamp_min(1e-20))
+                t = sum(float(self._misfit(p[c:c + chunk], sums)) for c in range(0, len(p), chunk))
+        finally:
+            self.kin = kin
+        return t / max(1, int(self.use[p].sum()))
+
+    def forget(self):
+        """Start the averages of the optimiser for the structure factors anew (after a jump)."""
+        for q in (self.model.x, getattr(self.model, "xa", None)):
+            self.opt.state.pop(q, None)
+
     def mean_thickness(self):
         if "thickness" in self.model.opt.field:
             return float(self.model.local()["thickness"].mean())
@@ -298,8 +322,10 @@ class Fit:
             t, w = self.model.thicknesses()
             return float((t * w).sum())
 
-    def run(self, epochs=None, progress=None, stop=None, every=10, checkpoint=None, seconds=None):
-        """Epochs until o.epochs (or `epochs` more); checkpoint: file written every minute and at the end."""
+    def run(self, epochs=None, progress=None, stop=None, every=10, checkpoint=None, seconds=None,
+            hook=None):
+        """Epochs until o.epochs (or `epochs` more); checkpoint: file written every minute and at the end;
+        hook(fit): called after every epoch (particle swarm)."""
         rng = np.random.default_rng([self.o.seed, self.epoch])
         end = self.o.epochs if epochs is None else self.epoch + epochs
         t0 = tc = time.time()
@@ -307,6 +333,8 @@ class Fit:
             self.step_epoch(rng)
             if not np.isfinite(self.history[-1][0]):
                 raise FloatingPointError("the misfit is not finite: use a smaller step (lr)")
+            if hook:
+                hook(self)
             if progress and (self.epoch % every == 0 or self.epoch == end):
                 progress(self.epoch / end, "epoch %d: chi2 %.3f, R %.1f %%, t %.1f A" % (
                     self.epoch, self.history[-1][0], 100 * self.history[-1][1], self.history[-1][2]))
@@ -381,13 +409,21 @@ class Fit:
         return self
 
 
+def make_fit(frame, inten, mopt, fopt, thickness, device=None, **film):
+    """Fit with the beam model or the layer model (option kind); film: file, progress, stop for the layer model."""
+    if mopt.kind == "layers":
+        from .layers import LayerFit
+        return LayerFit(frame, inten, mopt, fopt, thickness, device, **film)
+    return Fit(frame, inten, mopt, fopt, thickness, device)
+
+
 def thickness_scan(frame, inten, mopt, fopt, values, device=None, n_patterns=60, progress=None):
     """Misfit of the known structure for several thicknesses (start value of the fit): (values, R factors)."""
     rng = np.random.default_rng(0)
     p = np.sort(rng.choice(len(inten.tilts), min(n_patterns, len(inten.tilts)), replace=False))
     from .extract import Intensities
     sub = Intensities(inten.hkl, inten.tilts[p], inten.I[p], inten.sigma[p], inten.valid[p])
-    f = Fit(frame, sub, mopt, FitOptions(**{**asdict(fopt), "start": "structure"}), values[0], device)
+    f = Fit(frame, sub, mopt, FitOptions(**{**asdict(fopt), "start": "structure"}), values[0], device, inten)
     out = []
     for i, t in enumerate(values):
         f.model.log_t.data.fill_(float(np.log(t)))

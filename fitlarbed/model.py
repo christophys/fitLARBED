@@ -21,6 +21,7 @@ so measured weak reflections enter the fit as well, and with them structure fact
 from __future__ import annotations
 
 import ctypes
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -136,11 +137,15 @@ def evolve(A, c, t):
 
 @dataclass
 class ModelOptions:
+    kind: str = "beams"              # "layers": layered film, propagated layer by layer with any stacking (layers.py)
     energy_eV: float = 200e3
     gmax: float = 1.0                # strong and weak beams up to this |g| (1/Angstrom)
     s_strong: float = 0.02           # |s_g| of strong beams (1/Angstrom), selection "excitation"
     s_weak: float = 0.06             # |s_g| of weak beams; 0: no weak beams
-    selection: str = "excitation"    # or "coupling": criterion of Wang & De Graef, eq. 21, with c_strong, c_weak
+    selection: str = "excitation"    # "coupling": criterion of Wang & De Graef, eq. 21, with c_strong, c_weak; "data":
+                                     # by the measured intensity of the reflection in (or next to) this pattern
+    i_strong: float = 0.05           # selection "data": strong from this share of the largest diffracted intensity,
+    i_weak: float = 0.005            # weak from this one; with laue=True only within |s_g| <= s_weak
     c_strong: float = 40.0
     c_weak: float = 120.0
     method: str = "symmetric"        # bethe | wang | symmetric
@@ -160,6 +165,11 @@ class ModelOptions:
                                      # specimen while it is tilted: "tilt" (of the crystal), "thickness", "twins", "bend"
     field_step: float = 30.0         # distance of the control points of these maps (mrad)
     field_range: float = 0.0         # they cover |tilt| <= field_range (mrad); 0: from the data
+    stacking: str = "faults"         # kind "layers": perfect | faults (within each twin) | any (rotated layers, too)
+    max_layers: int = 0              # thickest stack tried (0: 10, with "any" 7); perfect stacks up to 12
+    slices: int = 6                  # slices per layer
+    gmax_u: float = 1.6              # structure factors up to this |g| are fitted
+    symmetry: bool = True            # equivalent structure factors are equal (point group of the crystal)
     convergence: float = 0.0         # semi-angle of the illumination cone in mrad (start value if it is refined)
 
 
@@ -174,26 +184,99 @@ def twin_rotations(frame, twins):
     return out
 
 
+def excitation(frame, hkl, tilts, K, D=np.eye(3)):
+    """Excitation errors s_g (1/Angstrom), (tilts, reflections)."""
+    g, k = frame.g(hkl), K * cr.directions(tilts) @ D
+    return (-(2 * k @ g.T) - (g ** 2).sum(1)) / (2 * K)
+
+
+def envelope(crystal, hkl, energy_eV):
+    """Expected |U_g| of randomly placed atoms (Wilson statistics): needs the composition only."""
+    s = np.linalg.norm(crystal.g(hkl), axis=1)
+    v = sum(cr.fe(e, s) ** 2 * np.exp(-4 * np.pi ** 2 * u * s ** 2) for e, u in zip(crystal.symbols, crystal.uiso))
+    return np.sqrt(v) * cr.gamma(energy_eV) / (np.pi * crystal.volume)
+
+
+def measured_strength(inten, tilts=None):
+    """Measured intensities relative to the largest diffracted one, for the choice of the beams: median over each
+    pattern and its four neighbours in tilt; gaps are filled from there, clipped intensities count as 1."""
+    from scipy.spatial import cKDTree
+    I, t = np.where(inten.valid & np.isfinite(inten.I), inten.I, np.nan), inten.tilts
+    diff = inten.hkl.any(1)
+    top = np.nanquantile(I[:, diff], .9999)
+    clip = ~inten.valid & (np.nan_to_num(inten.I) > .3 * top)
+    q = t if tilts is None else np.atleast_2d(tilts)
+    _, n = cKDTree(t).query(q, k=min(5, len(t)))
+    n = n.reshape(len(q), -1)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        r = np.nanmedian(I[n], 1) / top
+    return np.where(np.isnan(r) & clip[n].any(1), 1.0, np.clip(r, 0, None))
+
+
+def beam_limits(frame, hkl, o):
+    """Largest |s_g| (1/Angstrom) of strong and of weak beams for every reflection; None for the selection "data"."""
+    n = len(hkl)
+    if o.selection == "coupling":                              # |s| / (lambda |U|) <= c, with the largest coupling of
+        e = envelope(frame.crystal, (hkl[:, None] - hkl[None]).reshape(-1, 3), o.energy_eV).reshape(n, n)
+        np.fill_diagonal(e, 0)                                 # the reflection to any other one
+        m = np.maximum(e.max(1), 1e-12) * cr.wavelength(o.energy_eV)
+        return o.c_strong * m, o.c_weak * m
+    if o.selection == "excitation":
+        return np.full(n, o.s_strong), np.full(n, o.s_weak)
+    return None
+
+
+def select_beams(frame, hkl, s, o, strength=None):
+    """Strong and weak beams, two boolean arrays (patterns, reflections), from the excitation errors s.
+
+    strength (selection "data"): measured relative intensities of these reflections, NaN where nothing was measured;
+    there the limits of |s_g| decide."""
+    s = np.abs(s)
+    if o.selection == "data":
+        if strength is None:
+            raise ValueError("the selection by measured intensity needs the intensities (tab 2)")
+        known = np.isfinite(strength)
+        r = np.where(known, strength, 0)
+        near = s <= o.s_weak if o.laue else np.ones(s.shape, bool)
+        strong = np.where(known, (r >= o.i_strong) & near, s <= o.s_strong)
+        weak = np.where(known, (r >= o.i_weak) & near, s <= o.s_weak)
+    else:
+        a, b = beam_limits(frame, hkl, o)
+        strong, weak = s <= a, s <= b
+    strong[:, ~hkl.any(1)] = True
+    return strong, weak & ~strong
+
+
+def same_spot(frame, hkl, ref, rods):
+    """Index in hkl (measured reflections) of the spot in which the reflections ref appear; -1: not measured."""
+    from scipy.spatial import cKDTree
+    n = frame.normal
+    tr = (lambda g: g - (g @ n)[:, None] * n) if rods else (lambda g: g)
+    d, j = cKDTree(tr(frame.g(hkl))).query(tr(frame.g(ref)))
+    return np.where(d < 2e-3, j, -1)
+
+
 class LarbedModel(torch.nn.Module):
     """Intensities of the reflections hkl for beam tilts (mrad, in the frame), as a function of U_g, thickness etc.
 
     hkl: all reflections that may be strong or weak (000 first).  Use :func:`crystal.reflections`."""
 
-    def __init__(self, frame, tilts, opt: ModelOptions, hkl=None, device=None, u0=None, thickness=400.0):
+    def __init__(self, frame, tilts, opt: ModelOptions, hkl=None, device=None, u0=None, thickness=400.0, data=None):
         super().__init__()
         self.frame, self.opt = frame, opt
         self.dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.D = twin_rotations(frame, opt.twins)
         if hkl is None and opt.laue:
-            reach = opt.s_strong if opt.selection == "excitation" else 0.02
-            hkl = cr.reflections_3d(frame, opt.gmax, tilts, max(reach, opt.s_weak if opt.selection == "excitation"
-                                                                else 0.03), opt.energy_eV, self.D)
+            reach = max(opt.s_strong, opt.s_weak) if opt.selection != "coupling" else 0.03
+            hkl = cr.reflections_3d(frame, opt.gmax, tilts, reach, opt.energy_eV, self.D)
         self.hkl = cr.reflections(frame, opt.gmax) if hkl is None else np.asarray(hkl)
         assert (self.hkl[0] == 0).all(), "000 must be the first reflection"
         self._domains()
         self.K = 1 / cr.wavelength(opt.energy_eV)
         self.tilts = np.atleast_2d(np.asarray(tilts, float))
-        self._select()
+        self._partners()
+        self._select(data)
         self._unique()
         f = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=self.dev)
         self.g = f(frame.g(self.hkl))
@@ -217,7 +300,6 @@ class LarbedModel(torch.nn.Module):
         self._fields()
         self.per_thickness = False                            # True: intensities of every thickness node
         self._rods()
-        self._partners()
 
     def _fields(self):
         """Maps over the beam tilt: bicubic B-splines on a square grid of control points.  B: (patterns, points)."""
@@ -336,30 +418,25 @@ class LarbedModel(torch.nn.Module):
 
     # ------------------------------------------------------------------ beam selection
     def envelope(self, hkl):
-        """Expected |U_g| of randomly placed atoms (Wilson statistics): needs the composition only."""
-        c = self.frame.crystal
-        s = np.linalg.norm(c.g(hkl), axis=1)
-        v = sum(cr.fe(e, s) ** 2 * np.exp(-4 * np.pi ** 2 * u * s ** 2) for e, u in zip(c.symbols, c.uiso))
-        return np.sqrt(v) * cr.gamma(self.opt.energy_eV) / (np.pi * c.volume)
+        return envelope(self.frame.crystal, hkl, self.opt.energy_eV)
 
     def excitation(self, dom=0):
         """A_gg / (2 K) = s_g for all tilts, shape (patterns, reflections)."""
-        g, k = self.frame.g(self.hkl), self.K * cr.directions(self.tilts) @ self.D[dom]
-        return (-(2 * k @ g.T) - (g ** 2).sum(1)) / (2 * self.K)
+        return excitation(self.frame, self.hkl, self.tilts, self.K, self.D[dom])
 
-    def _select(self):
-        o, s = self.opt, np.abs(np.concatenate([self.excitation(d) for d in range(len(self.D))]))
-        if o.selection == "coupling":
-            # largest coupling of every reflection to any other one, |s| / (lambda |U|) <= c
-            d = (self.hkl[:, None] - self.hkl[None]).reshape(-1, 3)
-            e = self.envelope(d).reshape(len(self.hkl), -1)
-            np.fill_diagonal(e, 0)
-            r = s * self.K / np.maximum(e.max(1), 1e-12)
-            strong, weak = r <= o.c_strong, r <= o.c_weak
-        else:
-            strong, weak = s <= o.s_strong, s <= o.s_weak
-        strong[:, 0] = True
-        weak &= ~strong
+    def _select(self, data=None):
+        o, r = self.opt, None
+        if o.selection == "data" and data is not None:             # data: Intensities of the same scan
+            j = same_spot(self.frame, data.hkl, self.hkl, o.rods)
+            r = np.where(j >= 0, measured_strength(data, self.tilts)[:, j], np.nan)
+            R = []
+            for p in self.perm:                                    # reflection p[i] of the twin appears in spot i
+                q = np.full(r.shape, np.nan)
+                q[:, p[p >= 0]] = r[:, p >= 0]
+                R.append(q)
+            r = np.concatenate(R)
+        strong, weak = select_beams(self.frame, self.hkl, np.concatenate([self.excitation(d) for d in range(len(
+            self.D))]), o, r)
         ls = [np.flatnonzero(a) for a in strong]
         lw = [np.flatnonzero(a) for a in weak]
         pad = lambda L, m: np.array([np.r_[a, np.full(m - len(a), -1)] for a in L], int).reshape(len(L), m)

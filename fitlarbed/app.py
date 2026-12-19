@@ -253,6 +253,40 @@ def shape_figure(r, directions, scale, fit=None):
     return f
 
 
+def direct_beam(m):
+    """(row, column) of the brightest spot of one pattern (centre of mass around the smoothed maximum)."""
+    from scipy.ndimage import gaussian_filter
+    p = np.unravel_index(gaussian_filter(np.asarray(m, float), 3).argmax(), m.shape)
+    y, x = [np.arange(max(0, q - 8), min(n, q + 9)) for q, n in zip(p, m.shape)]
+    w = np.clip(m[np.ix_(y, x)] - np.median(m), 0, None)
+    return (float((w.sum(1) * y).sum() / w.sum()), float((w.sum(0) * x).sum() / w.sum())) if w.sum() > 0 else p
+
+
+def stack_figure(r, most=14):
+    """The stacks of a layer fit, drawn as columns of layers, with their shares of the area."""
+    from matplotlib.figure import Figure
+    col = dict(zip("ABCDEFGH", ("#257de0", "#f47230", "#2e9e6b", "#8a63d2", "#c9a100", "#d1477a", "#5b6770", "#1b1b1b")))
+    o = np.argsort(-r["stack_shares"])[:most]
+    S, w = [str(r["stacks"][i]) for i in o], r["stack_shares"][o]
+    f = Figure(figsize=(14, 4.4), layout="constrained")
+    a, b = f.subplots(2, 1, height_ratios=[2.6, 1], sharex=True)
+    top = max(len(s) // 2 for s in S)
+    for i, s in enumerate(S):
+        for j in range(len(s) // 2):
+            t, p = s[2 * j], s[2 * j + 1]
+            a.bar(i, .9, .62, bottom=j, color=col[p], alpha=1 if t == "+" else .55, hatch=None if t == "+" else "///",
+                  edgecolor="w", lw=0)
+            a.text(i, j + .45, p, ha="center", va="center", color="w" if t == "+" else "k", fontsize=9, weight="bold")
+    a.set(ylabel="layer (beam enters at 1)", ylim=(top, 0), yticks=np.arange(top) + .45)
+    a.set_yticklabels(range(1, top + 1))
+    a.set_title("Stacking found in the film: letters = lateral position; hatched = twin (rotated by 180°)", fontsize=11)
+    b.bar(range(len(S)), 100 * w, .62, color="#8a949e")
+    b.set(ylabel="area (%)", xticks=[], xlabel=f"the {len(S)} stacks with the largest shares ({100 * w.sum():.0f} % of the area)")
+    for x in (a, b):
+        x.spines[["top", "right"]].set_visible(False)
+    return f
+
+
 class App:
     def __init__(self, data_dir=None, work_dir=None, server_mode=False, secure=True, allowed_hosts=None,
                  trusted_hosts=None):
@@ -345,6 +379,10 @@ class App:
                                      W.VBox([self.w_zone, self.w_g1, self.w_g2])])])
 
     def _preset(self, c):
+        if c["new"] in cr.PRESETS and c["new"] != "Bi2Se3" and self.m_kind.value == "layers":         # back to one flat crystal
+            self.m_kind.value, self.m_bend.value, self.m_twin.value, self.m_abs.value = "beams", "", "", "proportional"
+            self.m_ftilt.value = self.m_fthick.value = self.m_fbend.value = self.m_bg.value = False
+            self.m_floor.value, self.m_scale.value, self.m_ft.value = 0.002, "pattern", 0.3
         if c["new"] == "MgO":
             self.w_zone.value, self.w_g1.value, self.w_g2.value = "0 0 1", "2 0 0", "0 2 0"
             self.w_mode.value = "2d"
@@ -355,6 +393,10 @@ class App:
             self.w_zone.value, self.w_g1.value, self.w_g2.value = "0 0 1", "1 0 0", "0 1 0"
             self.w_mode.value, self.w_gmax.value, self.m_gmax.value = "film", 1.3, 1.3
             self.m_s1.value, self.m_s2.value = 0.03, 0.08
+            self.m_kind.value, self.m_bend.value, self.m_t.value = "layers", "15 0", 75
+            self.m_twin.value = "-1 0 0; 0 -1 0; 0 0 1"
+            self.m_ftilt.value = self.m_fthick.value = self.m_fbend.value = self.m_bg.value = True
+            self.m_abs.value, self.m_floor.value, self.m_scale.value, self.m_ft.value = "none", 0.005, "global", 0.0
         elif c["new"] == "K2Nb14O36":
             self.w_zone.value, self.w_g1.value, self.w_g2.value = "0 0 1", "1 0 0", "0 1 0"
             self.w_mode.value, self.w_gmax.value, self.m_gmax.value = "crystal", 0.9, 0.75
@@ -428,15 +470,40 @@ class App:
         self.data, self.sources, self.state, self.inten, self.fit = data, sources, None, None, None
         self._say(self.s_data, data.summary())
         self.log(data.summary())
+        self._show_pattern()
+
+    def _show_pattern(self, lattice=None):
+        """Tab 1: one pattern in 1/Å.  lattice: scale found with the crystal lattice (1/Å per pixel), better than the one
+        stored in the files."""
+        data = self.data
         from matplotlib.figure import Figure
-        f = Figure(figsize=(10, 4.4), layout="constrained")
-        a = f.subplots(1, 2)
-        m = data[len(data) // 2]
-        a[0].imshow(np.log(np.clip(m, 0, None) + 5), cmap="magma")
-        a[0].set_title(f"pattern {len(data) // 2} (log)")
+        f = Figure(figsize=(12, 5.2), layout="constrained")
+        a = f.subplots(1, 2, width_ratios=[1.15, 1])
+        n, sc = len(data) // 2, lattice or data.scale
+        m = data[n]
+        c = direct_beam(m)
+        e = (np.array([-.5 - c[1], m.shape[1] - .5 - c[1], m.shape[0] - .5 - c[0], -.5 - c[0]]) * (sc or 1)).tolist()
+        im = a[0].imshow(np.log10(np.clip(m, 0, None) + 5), cmap="magma", extent=e)
+        v = [t for t in (5, 10, 30, 100, 300, 1e3, 3e3, 1e4, 3e4, 1e5) if t < m.max() + 5]
+        b = f.colorbar(im, ax=a[0], shrink=.85, ticks=np.log10(np.array(v) + 5))
+        b.ax.set_yticklabels([f"{t:g}" for t in v])
+        b.set_label("intensity (counts, log)")
+        unit = "1/Å" if sc else "pixels; the files contain no calibration"
+        how = "calibrated with the crystal lattice" if lattice else "calibration stored in the files" if sc else "not calibrated"
+        a[0].set(title=f"pattern {n}, {how}", xlabel=f"x ({unit})", ylabel="y (1/Å)" if sc else "y (pixels)")
         a[1].scatter(*data.tilts.T, s=4, color=BLUE)
         a[1].set(title="beam tilts (mrad)", aspect="equal")
         self._show(self.i_data, f)
+        if lattice and data.scale and abs(lattice / data.scale - 1) > .02:
+            self.log(f"scale of the patterns from the lattice: {lattice:.5f} 1/Å per pixel; the files say {data.scale:.5f} "
+                     f"({100 * (data.scale / lattice - 1):+.0f} %)")
+
+    def _lattice_scale(self, st):
+        """1/Å per pixel from the indexed pattern (mean of both directions)."""
+        if getattr(st, "scale", None):
+            return float(st.scale)
+        e = self.frame(False).g([_hkl(self.w_g1.value), _hkl(self.w_g2.value)])[:, :2]
+        return float(np.sqrt(abs(np.linalg.det(e) / np.linalg.det(st.basis))))
 
     # ================================================================== 2 intensities
     def _tab_extract(self):
@@ -537,6 +604,7 @@ class App:
             a[2].axvline(o.r_in, color=GREY, lw=1)
             a[2].set(xlabel="radius (px)", title="share of the spot inside the radius")
         self._show(self.i_prep, f)
+        self._show_pattern(self._lattice_scale(st))
         self._say(self.s_ext, f"{title}: " + "; ".join(st.notes))
         for n in st.notes:
             self.log(n)
@@ -559,6 +627,7 @@ class App:
         for n in self.state.notes:
             self.log(n)
         self._say(self.s_ext, "Extracted: " + "; ".join(self.state.notes))
+        self._show_pattern(self.state.scale or None)
         self._show(self.i_prep, figure3d(self.state, self.inten, self.frame()))
         self._maps()
 
@@ -734,6 +803,11 @@ class App:
     # ================================================================== 3 model and fit
     def _tab_fit(self):
         dd = lambda o, v, d: W.Dropdown(options=o, value=v, description=d, style=S, layout=_lay())
+        self.m_kind = dd([("beams (strong and weak)", "beams"), ("layer by layer (layered film)", "layers")], "beams",
+                         "model")
+        self.m_sel = dd([("coupling, or |s| in 3D", "auto"), ("distance |s|", "excitation"),
+                         ("coupling |s|/λ|U|", "coupling"), ("measured intensity", "data")], "auto", "select beams by")
+        self.m_i1, self.m_i2 = _num(0.05, "strong: I/I_max ≥"), _num(0.005, "weak: I/I_max ≥")
         self.m_gmax = _num(2.4, "beams up to |g| (1/Å)")
         self.m_cs, self.m_cw = _num(10.0, "strong: |s|/λ|U| ≤"), _num(80.0, "weak: |s|/λ|U| ≤")
         self.m_method = dd([("symmetric", "symmetric"), ("Wang & De Graef, eq. 20", "wang"), ("Bethe, eq. 7", "bethe")],
@@ -744,11 +818,20 @@ class App:
         self.m_t = _num(300.0, "thickness (Å)")
         self.m_nodes = _text("", "thickness histogram (Å)", placeholder="e.g. 60 120 200 300 430 600")
         self.m_start = dd([("random phases", "kinematic"), ("zero phases", "patterson"),
-                           ("known structure", "structure"), ("fully random", "random")], "kinematic", "start")
+                           ("known structure", "structure"), ("known, disturbed by ±40 %", "disturbed"),
+                           ("fully random", "random")], "kinematic", "start")
+        how = [("independent of each other", "many"), ("particle swarm", "swarm")]
+        self.m_nstart, self.m_search = _int(1, "number of starts"), dd(how, "many", "several starts")
+        self.h_search = dd(how, "many", "several starts")
+        W.link((self.m_search, "value"), (self.h_search, "value"))
+        self.m_stack = dd([("perfect crystal, two twins", "perfect"), ("with stacking faults", "faults"),
+                           ("any, rotated layers too", "any")], "faults", "stacking")
+        self.m_layers = _int(0, "layers at most (0: auto)")
+        self.m_sym = W.Checkbox(value=True, description="equal U for equivalent reflections", indent=False)
         self.m_epochs, self.m_lr = _int(100, "epochs"), _num(0.02, "step (relative to |U|)")
         self.m_scale = dd([("one per pattern", "pattern"), ("one for all", "global")], "pattern", "intensity scale")
         self.m_rel, self.m_floor = _num(0.1, "relative error"), _num(0.002, "error floor (rel.)")
-        self.m_s1, self.m_s2 = _num(0.004, "3D, strong: |s| ≤ (1/Å)"), _num(0.015, "3D, weak: |s| ≤ (1/Å)")
+        self.m_s1, self.m_s2 = _num(0.004, "strong: |s| ≤ (1/Å)"), _num(0.015, "weak: |s| ≤ (1/Å)")
         self.m_conv = _num(0.0, "convergence (mrad)")
         self.m_convfit = W.Checkbox(value=True, description="refine the convergence angle (if > 0)", indent=False)
         self.m_kin = _num(0.0, "kinematic weights until")
@@ -762,19 +845,45 @@ class App:
         self.i_local = self._image()
         self.m_ft = _num(0.3, "tilt error/frame (mrad)")
         self.m_gdata = _num(0.0, "compare |g| ≤ (0: all)")
-        self.s_fit, self.i_fit, self.i_cmp = W.HTML(), self._image(), self._image()
+        self.s_fit, self.i_fit, self.i_cmp, self.i_stack = W.HTML(), self._image(), self._image(), self._image()
+        self.e_show = dd([("the whole scan", "scan"), ("one pattern", "one")], "scan", "show")
+        self.e_n = W.IntSlider(value=0, min=0, max=0, description="pattern", continuous_update=False, style=S,
+                               layout=_lay("420px"))
+        self.e_az = _text("", "direction of the cut (°)", placeholder="automatic")
+        self.i_ew, self.s_ew = self._image(), W.HTML()
+        for w in (self.m_kind, self.m_sel, self.m_gmax, self.m_cs, self.m_cw, self.m_s1, self.m_s2, self.m_i1, self.m_i2,
+                  self.e_show, self.e_n, self.e_az, self.m_twin):
+            w.observe(self._ewald_changed, "value")
+        for w in (self.m_kind, self.m_sel, self.w_mode):
+            w.observe(self._which_fields, "value")
         b = W.HBox([self._button("count beams", self._count, self.s_fit, "calculator"),
                     self._button("scan thickness", self._scan, self.s_fit, "line-chart"),
                     self._button("fit here", self._run_fit, self.s_fit, "play", "primary"),
                     self._button("continue", lambda: self._run_fit(True), self.s_fit, "forward")])
+        self.box_layers = W.VBox([
+            W.HTML("<small>The film is propagated layer by layer with all beams up to |g|. The maps of the uneven specimen and "
+                   "the stacking are determined first, with the known structure; every start then uses this film. This "
+                   "takes a few minutes the first time.</small>"),
+            W.HBox([self.m_stack, self.m_layers, self.m_sym])])
+        self._which_fields()
         return W.VBox([
             W.HTML("Strong beams are coupled exactly, weak beams through Bethe potentials (Wang &amp; De Graef 2016), so "
                    "that reflections of high order take part at little cost. Use this tab for tests; long fits with "
                    "many starts belong on the cluster (tab 4)."),
-            W.HBox([W.VBox([self.m_gmax, self.m_cs, self.m_cw, self.m_method, self.m_abs, self.m_centro]),
-                    W.VBox([self.m_start, self.m_t, self.m_nodes, self.m_scale, self.m_ft, self.m_gdata]),
-                    W.VBox([self.m_epochs, self.m_lr, self.m_rel, self.m_floor, self.m_kin, self.m_conv, self.m_convfit]),
-                    W.VBox([self.m_s1, self.m_s2, self.m_twin, self.m_fstep, self.m_bend, self.m_bg])]),
+            W.HTML("<b>Which beams take part</b>"),
+            W.HBox([W.VBox([self.m_kind, self.m_gmax, self.m_sel]),
+                    W.VBox([self.m_cs, self.m_cw, self.m_i1, self.m_i2, self.m_s1, self.m_s2]),
+                    W.VBox([self.e_show, self.e_n, self.e_az,
+                            self._button("show the Ewald sphere", self._ewald, self.s_ew, "globe")])]),
+            self.box_layers, self.s_ew, self.i_ew,
+            W.HTML("<b>Model and fit</b>"),
+            W.HBox([W.VBox([self.m_start, self.m_nstart, self.m_search, self.m_epochs, self.m_lr, self.m_kin, self.m_gdata]),
+                    W.VBox([self.m_t, self.m_nodes, self.m_twin, self.m_method, self.m_abs, self.m_conv, self.m_convfit]),
+                    W.VBox([self.m_scale, self.m_rel, self.m_floor, self.m_ft, self.m_fstep, self.m_bend, self.m_bg,
+                            self.m_centro])]),
+            W.HTML("<small><b>several starts</b>: <i>independent</i> fits, the one with the lowest misfit is shown; or a "
+                   "<i>particle swarm</i>: for the first 60 % of the epochs, every start is drawn again and again towards its "
+                   "own best point and towards the best of three others.</small>"),
             W.HBox([W.HTML("<b>Uneven specimen</b>: the beam moves over it during the scan &nbsp;"), self.m_ftilt,
                     self.m_fthick, self.m_ftwin, self.m_fbend]),
             W.HTML("<small>These quantities become smooth maps over the beam tilt (splines), fitted with the structure "
@@ -784,7 +893,50 @@ class App:
                    "scattering count more (1/C₂, after G. Kornilov); helps fits that start from random phases. While "
                    "the weights change, the misfit may rise; compare only its final values. "
                    "<b>convergence</b>: semi-angle of the illumination; 0 = parallel, otherwise four times slower.</small>"),
-            b, self.s_fit, self.i_fit, self.i_local, self.i_cmp])
+            b, self.s_fit, self.i_fit, self.i_stack, self.i_local, self.i_cmp])
+
+    def _which_fields(self, _=None):
+        """Show only the settings that matter for this model and selection."""
+        if self.w_mode.value != "film" and self.m_kind.value == "layers":
+            self.m_kind.value = "beams"                                        # only films have layers to stack
+        lay, three = self.m_kind.value == "layers", self.w_mode.value != "2d"
+        sel = self.m_sel.value if self.m_sel.value != "auto" else "excitation" if three else "coupling"
+        for w, on in ((self.m_cs, sel == "coupling"), (self.m_cw, sel == "coupling"), (self.m_s1, sel != "coupling"),
+                      (self.m_s2, sel != "coupling"), (self.m_i1, sel == "data"), (self.m_i2, sel == "data")):
+            w.layout.display = "" if on and not lay else "none"
+        for w in (self.m_sel, self.m_nodes, self.m_twin, self.m_method, self.m_conv, self.m_convfit, self.m_kin, self.m_scale,
+                  self.m_ft, self.m_ftwin):
+            w.layout.display = "none" if lay else ""
+        self.box_layers.layout.display = "" if lay else "none"
+
+    def _ewald(self):
+        """Ewald sphere from the side and from above, with the role of every reflection."""
+        from .views import ewald_figure
+        t = self.inten.tilts if self.inten is not None else self._need(self.data, "open data or intensities first").tilts
+        self.e_n.max = len(t) - 1
+        n = self.e_n.value if self.e_show.value == "one" else None
+        mo = self.options()[0]
+        if mo.selection == "data" and self.inten is None:
+            raise ValueError("the selection by measured intensity needs the intensities (tab 2)")
+        az = _floats(self.e_az.value, 1)[0] if self.e_az.value.strip() else None
+        self._show(self.i_ew, ewald_figure(self.frame(), mo, t, n, self.inten, az))
+        text = "The layer model couples all rods up to |g| exactly. " if mo.kind == "layers" else (
+            "Shaded: distance from the Ewald sphere within which a reflection is strong (blue) or weak (orange)"
+            + ("" if n is not None else ", for all tilts of the scan") + ". ") if mo.selection != "data" else (
+            "Strong and weak follow the measured intensity; reflections that were not measured follow |s|. ")
+        if n is not None:
+            text += f"Beam tilt of this pattern: {t[n][0]:.1f}, {t[n][1]:.1f} mrad. "
+        self._say(self.s_ew, text + ("" if self.inten is not None else
+                                     "The recorded tilts are shown; they are calibrated in tab 2."))
+
+    def _ewald_changed(self, _=None):
+        if self.i_ew.layout.display == "none" or (self.task.thread is not None and self.task.thread.is_alive()):
+            return                                                             # not shown yet, or a fit is running
+        try:
+            self._ewald()
+        except Exception as e:  # noqa: BLE001
+            self._say(self.s_ew, e, False)
+
 
     def options(self):
         from .fit import FitOptions
@@ -800,10 +952,17 @@ class App:
             raise ValueError("local bending needs a start value for 'bent in the beam', e.g. 15 -5")
         if "twins" in field and not self.m_twin.value:
             raise ValueError("a map of the twin share needs twin domains")
-        mo = ModelOptions(field=field, field_step=self.m_fstep.value, bend=bend, energy_eV=e,
-                          gmax=self.m_gmax.value, selection="excitation" if three else "coupling",
+        rods, lay = bool(m3.get("rods")) or self.w_mode.value == "film", self.m_kind.value == "layers"
+        if lay and not rods:
+            raise ValueError("the layer model is for thin films: choose the lattice '3D, thin film (rods)' in tab 2")
+        sel = self.m_sel.value if self.m_sel.value != "auto" else "excitation" if three else "coupling"
+        mo = ModelOptions(kind=self.m_kind.value, i_strong=self.m_i1.value, i_weak=self.m_i2.value,
+                          stacking=self.m_stack.value, max_layers=self.m_layers.value, symmetry=self.m_sym.value,
+                          gmax_u=max(1.6, self.m_gmax.value), field=tuple(f for f in field if f != "twins") if lay else field, 
+                          field_step=self.m_fstep.value, bend=bend, energy_eV=e,
+                          gmax=self.m_gmax.value, selection=sel,
                           s_strong=self.m_s1.value, s_weak=self.m_s2.value, laue=three,
-                          rods=bool(m3.get("rods")) or self.w_mode.value == "film", convergence=self.m_conv.value,
+                          rods=rods, convergence=self.m_conv.value,
                           twins=(_vectors(self.m_twin.value, 3),) if self.m_twin.value else (),
                           chunk=64 if three else 128, c_strong=self.m_cs.value,
                           c_weak=self.m_cw.value, method=self.m_method.value, absorption=self.m_abs.value,
@@ -816,11 +975,31 @@ class App:
         return mo, fo
 
     def _fit_object(self):
-        from .fit import Fit
-        return Fit(self.frame(), self._need(self.inten, "extract or load the intensities first (tab 2)"),
-                   *self.options(), self.m_t.value)
+        return self._make_fit()()
+
+    def _make_fit(self):
+        """Function (start, seed) -> fit with the settings of this tab."""
+        import hashlib
+        from dataclasses import asdict, replace as with_
+
+        from .fit import make_fit
+        fr, q, (mo, fo) = self.frame(), self._need(self.inten, "extract or load the intensities first (tab 2)"), self.options()
+        t, film = self.m_t.value, {}
+        if mo.kind == "layers":                                                 # the film is determined once
+            h = hashlib.sha1(json.dumps([asdict(mo), t, fo.rel_error, fo.floor, fo.background, fr.to_dict(),
+                                         fr.crystal.to_dict()], sort_keys=True).encode())
+            h.update(q.I.tobytes() + q.tilts.tobytes())
+            film = dict(film=os.path.join(self.work_dir, f"film_{h.hexdigest()[:12]}.npz"), progress=self.task.progress,
+                        stop=self.task.stop)
+        return lambda start=fo.start, seed=0: make_fit(fr, q, mo, with_(fo, start=start, seed=seed), t, **film)
 
     def _count(self):
+        if self.m_kind.value == "layers":
+            from .layers import LayerModel
+            m = LayerModel(self.frame(), self._need(self.inten, "extract or load the intensities first (tab 2)").tilts,
+                           self.options()[0])
+            return self._say(self.s_fit, f"{len(m.hk)} rods, all coupled exactly; {len(m.uhkl)} independent structure "
+                                         f"factors; layers of {m.layer.d:.2f} Å, {m.layer.n} lateral positions; device {m.dev}")
         f = self._fit_object()
         m = f.model
         n = [(a >= 0).sum(1) for a in (m.strong, m.weak)]
@@ -831,6 +1010,8 @@ class App:
         from .fit import thickness_scan
         q = self._need(self.inten, "extract or load the intensities first (tab 2)")
         mo, fo = self.options()
+        if mo.kind == "layers":
+            raise ValueError("the layer model finds the thickness by itself (press 'fit here')")
         mo.thickness_nodes = ()
         t = np.geomspace(40, 2000, 45)
         v, R = thickness_scan(self.frame(), q, mo, fo, t, progress=self.task.progress)
@@ -844,18 +1025,36 @@ class App:
         self._say(self.s_fit, f"best single thickness {v[R.argmin()] / 10:.1f} nm (R = {100 * R.min():.0f} %)")
 
     def _run_fit(self, cont=False):
-        if not cont or self.fit is None:
-            self.fit = self._fit_object()
-        f = self.fit
-        if cont:
-            f.o.epochs = f.epoch + self.m_epochs.value
-        f.run(progress=lambda q, t: self.task.progress(q, t), stop=self.task.stop, every=2)
+        n, many = self.m_nstart.value, []
+        if (not cont or self.fit is None) and n > 1:
+            if self.m_start.value in ("structure", "patterson"):
+                raise ValueError("several starts differ in their random numbers: choose random phases, or the known "
+                                 "structure disturbed")
+            from .search import run_many
+            many = run_many(self._make_fit(), [(f"start {k + 1}", self.m_start.value, k, True) for k in range(n)],
+                            self.m_epochs.value, self.m_search.value == "swarm", self.task.progress, self.task.stop)
+            f = self.fit = many[0][1]
+            for name, g in many:
+                self.log(f"{name}: misfit {g.final:.3f}, correlation with the structure model {g.result()['cc']:.3f}")
+        else:
+            if not cont or self.fit is None:
+                self.fit = self._fit_object()
+            f = self.fit
+            if cont:
+                f.o.epochs = f.epoch + self.m_epochs.value
+            f.run(progress=lambda q, t: self.task.progress(q, t), stop=self.task.stop, every=2)
+        for t in getattr(f, "notes", []):
+            self.log("film: " + t)
         p = os.path.join(self.work_dir, "fit.npz")
         f.save(p)
         z = load_npz(p)
-        r = dict(name="fit", z=z, meta=json.loads(str(z["meta"])))
-        self._show(self.i_fit, jb.figure([r], self.frame()))
-        self._say(self.s_fit, f"epoch {f.epoch}: misfit {f.history[-1][0]:.3f}, R {100 * f.history[-1][1]:.1f} %, mean "
+        r = dict(name=many[0][0] if many else "fit", z=z, meta=json.loads(str(z["meta"])))
+        self._show(self.i_fit, jb.figure([r] + [dict(name=m, z=dict(history=np.array(g.history))) for m, g in many[1:]],
+                                         self.frame()))
+        self.i_stack.layout.display = "none"
+        if "stacks" in z:
+            self._show(self.i_stack, stack_figure(z))
+        self._say(self.s_fit, (f"best of {n}: {many[0][0]}; " if many else "") + f"epoch {f.epoch}: misfit {f.history[-1][0]:.3f}, R {100 * f.history[-1][1]:.1f} %, mean "
                               f"thickness {f.history[-1][2] / 10:.1f} nm" + (
                                   f", convergence {r['meta']['convergence']:.2f} mrad" if f.model.opt.convergence else "")
                               + f"; correlation with the structure model {r['meta']['cc']:.3f}")
@@ -904,12 +1103,16 @@ class App:
             W.HTML("The job (settings and code) is stored in the NOMAD project of tab 1. The cluster pulls it and the raw "
                    "data through the NOMAD API, extracts the intensities, runs one fit per GPU and writes the results "
                    "back to <code>hpc_jobs/&lt;job&gt;/results</code>."),
-            W.HBox([W.VBox([self.h_name, self.h_src, self.h_epochs, self.h_seeds, self.h_patt, self.h_struct]),
+            W.HBox([W.VBox([self.h_name, self.h_src, self.h_epochs, self.h_seeds, self.h_search, self.h_patt,
+                            self.h_struct]),
                     W.VBox([self.h_part, self.h_gres, self.h_acc, self.h_time, self.h_par]),
                     W.VBox([self.h_mod, self.h_venv, self.h_mail, self.h_token])]),
             W.HTML("<small><b>token for the cluster</b>: leave empty to have one made. If your NOMAD does not allow that: "
                    "NOMAD profile menu &gt; Settings &gt; Tokens, new token with the scopes uploads:read and "
                    "uploads:write, and paste it here. It becomes part of the start script only.</small>"),
+            W.HTML("<small><b>particle swarm</b>: the fits of the job exchange their best structure factors through the job "
+                   "folder while they run. Only fits that run at the same time inform each other, so set <i>fits at the same "
+                   "time</i> as high as your cluster allows. The start from the known structure never takes part.</small>"),
             stage, self.s_stage,
             W.HTML("<hr><b>Submit directly</b><br>The password is used for this login only; it is not stored. The server "
                    "that runs this dashboard must be able to reach the login node."),
@@ -951,6 +1154,9 @@ class App:
             runs.append(dict(start="structure", seed=0))
         if not runs:
             raise ValueError("at least one start is needed")
+        swarm = self.h_search.value == "swarm"
+        if swarm and (min(sum(r["start"] != "structure" for r in runs), self.h_par.value) < 2):
+            raise ValueError("a particle swarm needs several starts and at least two fits at the same time")
         if raw and (not self.sources or any(not u for u, _ in self.sources)):
             raise ValueError("open the data from NOMAD (tab 1), or send the intensities extracted here")
         if not raw:
@@ -965,7 +1171,7 @@ class App:
         if raw and not three and self.state is not None:                    # what was found here is used on the cluster, too
             s.beam = tuple(self.state.centres.mean(0))
             s.basis = tuple(map(tuple, self.state.basis))
-        return jb.make_config(name, fr.crystal, fr.zone, fr.gx, self.m_t.value, mo, fo, runs,
+        return jb.make_config(name, fr.crystal, fr.zone, fr.gx, self.m_t.value, mo, fo, runs, search=self.h_search.value,
                               data=dict(files=[dict(upload_id=u, path=p) for u, p in self.sources]) if raw else None,
                               extraction=s if raw else None, intensities=None if raw else "intensities.npz", slurm=sl,
                               extraction3d=self.settings3d() if three else None,

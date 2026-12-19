@@ -76,15 +76,16 @@ echo "submitted report: $J"
 
 # ---------------------------------------------------------------------------------------------- configuration
 def make_config(name, crystal, zone, gx, thickness, model, fit, runs, data=None, extraction=None, intensities=None,
-                slurm=None, nomad=None, frame=None, extraction3d=None):
+                slurm=None, nomad=None, frame=None, extraction3d=None, search="many"):
     """data: dict(files=[dict(upload_id, path)]) for raw data that the cluster pulls from NOMAD, or intensities: name
     of an .npz in the job folder.  runs: list of dicts that override the fit options (start, seed, g_data, ...);
-    "structure_scale" multiplies the start values of a known structure, "thickness" the start thickness."""
+    "structure_scale" multiplies the start values of a known structure, "thickness" the start thickness.  search: "many"
+    (independent runs) or "swarm" (the runs inform each other, except starts from the known structure; search.py)."""
     d = lambda o: asdict(o) if hasattr(o, "__dataclass_fields__") else dict(o or {})
     return dict(version=1, name=name, crystal=crystal.to_dict(), zone=list(map(float, zone)), gx=list(map(float, gx)),
                 thickness=float(thickness), data=data, extraction=d(extraction) if extraction is not None else None,
                 frame=frame, extraction3d=d(extraction3d) if extraction3d is not None else None,
-                intensities=intensities, model=d(model), fit=d(fit), runs=list(runs),
+                intensities=intensities, model=d(model), fit=d(fit), runs=list(runs), search=search,
                 slurm=dict(SLURM_DEFAULTS, **(slurm or {})), nomad=nomad)
 
 
@@ -166,7 +167,7 @@ def stage(job_dir, cfg, api_url, token, host="hpc", token_days=30, progress=None
         tok, days, kind = api.job_token(token_days, name="fitLARBED " + cfg["name"])
     items = []
     for root, dirs, files in os.walk(job_dir):
-        skip = ("__pycache__",) + (("runs", "logs", "data", "report") if root == job_dir else ())
+        skip = ("__pycache__",) + (("runs", "logs", "data", "report", "swarm") if root == job_dir else ())
         dirs[:] = [d for d in dirs if d not in skip]
         for f in files:
             if not f.startswith("."):
@@ -249,7 +250,7 @@ def run_name(c, k):
 
 def run_fit(c, k, log=print, device=None, epochs=None):
     from .extract import Intensities
-    from .fit import Fit, FitOptions
+    from .fit import FitOptions, make_fit
     from .model import ModelOptions
     r = dict(c["runs"][k])
     d = _p(c, "runs", run_name(c, k))
@@ -262,7 +263,16 @@ def run_fit(c, k, log=print, device=None, epochs=None):
     fo = _tuples({**c["fit"], **{q: v for q, v in r.items() if q in FitOptions.__dataclass_fields__}}, FitOptions)
     if epochs:
         fo.epochs = epochs
-    f = Fit(frame_of(c, inten), inten, mo, fo, float(r.get("thickness", c["thickness"])), device)
+    told = [0.0]
+
+    def film(q, text):
+        if time.time() - told[0] > 20:
+            told[0] = time.time()
+            log(f"{100 * q:3.0f} % {text}", flush=True)
+    f = make_fit(frame_of(c, inten), inten, mo, fo, float(r.get("thickness", c["thickness"])), device,
+                 **(dict(film=_p(c, "film.npz"), progress=film) if mo.kind == "layers" else {}))
+    for n in getattr(f, "notes", []):
+        log("film: " + n)
     if r.get("structure_scale"):
         f.set_u(f.u_start * float(r["structure_scale"]))
     if os.path.exists(ck):
@@ -271,9 +281,13 @@ def run_fit(c, k, log=print, device=None, epochs=None):
             log(f"continuing at epoch {f.epoch}")
         except Exception as e:  # noqa: BLE001
             log(f"checkpoint not used ({e})")
-    log(f"{run_name(c, k)}: {f.n_obs} intensities, {len(f.model.uhkl)} structure factors, up to "
-        f"{f.model.strong.shape[1]} strong + {f.model.weak.shape[1]} weak beams, device {f.model.dev}")
-    t0, last = time.time(), [time.time()]
+    log(f"{run_name(c, k)}: {f.n_obs} intensities, {len(f.model.uhkl)} structure factors, " + (
+        f"{len(f.model.hk)} rods, {len(f.model.stacks)} stacks" if mo.kind == "layers" else
+        f"up to {f.model.strong.shape[1]} strong + {f.model.weak.shape[1]} weak beams") + f", device {f.model.dev}")
+    t0, last, hook = time.time(), [time.time()], None
+    if c.get("search") == "swarm" and fo.start != "structure":
+        from .search import Board, Particle
+        hook = Particle(f, Board(_p(c, "swarm")), k, every=max(4, fo.epochs // 40), log=lambda t: log("swarm, " + t, flush=True))
 
     def prog(q, text):
         log(text, flush=True)
@@ -281,7 +295,7 @@ def run_fit(c, k, log=print, device=None, epochs=None):
             last[0] = time.time()
             _status(d, f, time.time() - t0, False)
             push(c, [os.path.join(d, "status.json")], "runs/" + run_name(c, k), log)
-    f.run(progress=prog, checkpoint=ck, every=max(1, fo.epochs // 40))
+    f.run(progress=prog, checkpoint=ck, every=max(1, fo.epochs // 40), hook=hook)
     _status(d, f, time.time() - t0, True)
     open(done, "w").close()
     push(c, [ck, os.path.join(d, "status.json")], "runs/" + run_name(c, k), log)
@@ -315,10 +329,11 @@ def write_table(path, z, frame):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["h", "k", "l", "g_invA", "Re_U", "Im_U", "abs_U", "phase_deg", "Re_U_absorptive",
-                    "Im_U_absorptive", "Re_U_structure", "Im_U_structure"])
-        for h, s, u, a, m in zip(z["hkl"], g, z["u_aligned"], z["u_absorptive"], z["u_model"]):
+                    "Im_U_absorptive", "Re_U_structure", "Im_U_structure", "within_reach_of_scan"])
+        q = z["reached"] if "reached" in z else np.ones(len(g), bool)
+        for h, s, u, a, m, r in zip(z["hkl"], g, z["u_aligned"], z["u_absorptive"], z["u_model"], q):
             w.writerow([*map(int, h), f"{s:.5f}"] + [f"{v:.6g}" for v in (
-                u.real, u.imag, abs(u), np.degrees(np.angle(u)), a.real, a.imag, m.real, m.imag)])
+                u.real, u.imag, abs(u), np.degrees(np.angle(u)), a.real, a.imag, m.real, m.imag)] + [int(r)])
 
 
 def figure(runs, frame):
@@ -333,10 +348,11 @@ def figure(runs, frame):
         ax[0].semilogy(r["z"]["history"][:, 0], color=blue if r is runs[0] else grey, lw=2 if r is runs[0] else 1)
     ax[0].set(xlabel="epoch", ylabel="misfit (chi2)", title="Misfit" if len(runs) == 1 else f"Best of {len(runs)}: {runs[0]['name']}")
     z = runs[0]["z"]
-    g = np.linalg.norm(frame.g(z["hkl"]), axis=1)
-    ax[1].plot(g, abs(z["u_model"]), "o", ms=7, mfc="none", mec=grey, label="structure model")
-    ax[1].plot(g, abs(z["u_aligned"]), ".", ms=6, color=orange, label="fit")
-    ax[1].set(xlabel="|g| (1/Å)", ylabel="|U| (1/Å²)", title="Structure factors")
+    q = z["reached"] if "reached" in z else np.ones(len(z["hkl"]), bool)      # layer model: what the scan determines
+    g = np.linalg.norm(frame.g(z["hkl"]), axis=1)[q]
+    ax[1].plot(g, abs(z["u_model"][q]), "o", ms=7, mfc="none", mec=grey, label="structure model")
+    ax[1].plot(g, abs(z["u_aligned"][q]), ".", ms=6, color=orange, label="fit")
+    ax[1].set(xlabel="|g| (1/Å)", ylabel="|U| (1/Å²)", title="Structure factors" if q.all() else "Structure factors within reach of the scan")
     ax[1].legend(frameon=False)
     x, y, v = projected_potential(z["u_aligned"], z["hkl"], frame, runs[0]["meta"]["model"]["energy_eV"], cells=1.5)
     im = ax[2].imshow(v.T, origin="lower", extent=(0, x[-1], 0, y[-1]), cmap="gray")
@@ -362,11 +378,20 @@ def run_report(c, log=print):
         json.dump(dict(job=c["name"], best=rows[0]["run"], runs=rows, time=time.strftime("%Y-%m-%d %H:%M:%S")), f,
                   indent=1)
     write_table(os.path.join(d, "structure_factors.csv"), runs[0]["z"], frame)
+    extra = []
+    if "stacks" in runs[0]["z"]:
+        z = runs[0]["z"]
+        extra = ["stacks.csv"]
+        with open(os.path.join(d, "stacks.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["share_of_area", "layers", "stack (+ or - twin, lateral position; beam enters at the first layer)"])
+            for i in np.argsort(-z["stack_shares"]):
+                w.writerow([f"{z['stack_shares'][i]:.4f}", len(str(z["stacks"][i])) // 2, "'" + str(z["stacks"][i])])
     figure(runs, frame).savefig(os.path.join(d, "report.png"), dpi=140)
     for r in rows:
         log(f"{r['run']:28s} chi2 {r['chi2']:9.3f}  R {100 * r['R']:5.1f} %  t {r['thickness']:6.1f} A  "
             f"cc(model) {r['cc_model']:.3f}")
-    push(c, [os.path.join(d, n) for n in ("summary.json", "structure_factors.csv", "report.png")], log=log)
+    push(c, [os.path.join(d, n) for n in ("summary.json", "structure_factors.csv", "report.png", *extra)], log=log)
     return rows
 
 

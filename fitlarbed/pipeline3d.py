@@ -48,6 +48,7 @@ class State3D:
     sigma: float = 0.0
     thickness: float = 0.0
     tilt_map: np.ndarray = None
+    scale: float = 0.0               # 1/Angstrom per pixel, found with the lattice
     notes: list = field(default_factory=list)
 
 
@@ -140,6 +141,7 @@ def locate(data, crystal, s: Settings3D, progress=None, state=None):
     st.notes.append(f"{100 * o.indexed:.0f} % of the {len(o.info['peaks']) / o.indexed:.0f} strongest peaks on the lattice (by chance "
                     f"{100 * o.chance:.0f} %), deviation {o.rms[0] * 1e3:.1f}, {o.rms[1] * 1e3:.1f}, {o.rms[2] * 1e3:.1f} "
                     "x 10^-3 1/A (row, column, beam)")
+    st.scale = float(scale * o.info["camera"])
     st.notes.append("camera length x %.3f; beam along [%s] (direct lattice, zero tilt)" % (
         o.info["camera"], " ".join("%.2f" % v for v in uvw / np.abs(uvw).max())))
     return st
@@ -456,6 +458,7 @@ def extract_film(data, crystal, s, progress=None, stop=None):
     o = orient_film(q, st2.offsets, crystal, s.g1, s.g2, data.energy_eV, s.thickness, s.scale or data.scale,
                     progress=_part(progress, .7, .9))
     st = State3D(centres=st2.centres, offsets=st2.offsets, hkl=o["hkl"], thickness=o["thickness"], tilt_map=o["M"])
+    st.scale = float((s.scale or data.scale) * o["camera"])
     st.frame = cr.Frame(crystal, (0, 0, 1), tuple(s.g1), matrix=o["R"], surface=s.surface or tuple(
         np.eye(3, dtype=int)[int(np.argmax(np.abs(np.cross(s.g1, s.g2))))].tolist()))
     a = np.degrees(np.arccos(st.frame.normal[2]))
