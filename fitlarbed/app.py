@@ -1219,6 +1219,7 @@ class App:
         self.h_time, self.h_par = _text(d["time_fit"], "time per fit"), _int(d["max_parallel"], "fits at the same time")
         self.h_mod = _text("", "modules", placeholder="e.g. python/3.11 cuda/12.4")
         self.h_venv, self.h_mail = _text(d["venv"], "Python environment"), _text("", "e-mail")
+        self.h_clean = W.Checkbox(value=True, description="free the space on the cluster afterwards", indent=False)
         self.h_token = W.Password(description="token for the cluster", style=S, layout=_lay(),
                                   placeholder="automatic")
         self.s_owner = W.HTML()
@@ -1237,6 +1238,7 @@ class App:
         row = W.HBox([self._button("2. log in and submit", self._submit, self.s_ssh, task=self.task_hpc, icon="paper-plane", style="primary"),
                       self._button("queue and log", self._status, self.s_ssh, task=self.task_hpc, icon="refresh", width="150px"),
                       self._button("cancel the job", self._cancel, self.s_ssh, task=self.task_hpc, icon="ban", width="150px"),
+                      self._button("delete data of the job", self._clean, self.s_ssh, task=self.task_hpc, icon="trash", width="200px"),
                       self._button("log out", self._logout, self.s_ssh, "sign-out", thread=False, width="110px")])
         return W.VBox([
             W.HTML("The job (settings and code) is stored in the NOMAD project of tab 1. The cluster pulls it and the raw "
@@ -1245,13 +1247,17 @@ class App:
             W.HBox([W.VBox([self.h_name, self.h_src, self.h_epochs, self.h_seeds, self.h_search, self.h_patt,
                             self.h_struct]),
                     W.VBox([self.h_part, self.h_gres, self.h_acc, self.h_time, self.h_par]),
-                    W.VBox([self.h_mod, self.h_venv, self.h_mail, self.h_token])]), self.s_owner,
+                    W.VBox([self.h_mod, self.h_venv, self.h_mail, self.h_token, self.h_clean])]), self.s_owner,
             W.HTML("<small><b>token for the cluster</b>: leave empty to have one made. If your NOMAD does not allow that: "
                    "NOMAD profile menu &gt; Settings &gt; Tokens, new token with the scopes uploads:read and "
                    "uploads:write, and paste it here. It becomes part of the start script only.</small>"),
             W.HTML("<small><b>particle swarm</b>: the fits of the job exchange their best structure factors through the job "
                    "folder while they run. Only fits that run at the same time inform each other, so set <i>fits at the same "
                    "time</i> as high as your cluster allows. The start from the known structure never takes part.</small>"),
+            W.HTML("<small><b>free the space on the cluster afterwards</b>: when all fits are finished, every result is read back from "
+                   "NOMAD and compared. Only if all are identical, the raw data and the results are deleted on the cluster. Settings "
+                   "and logs stay, and so do raw data that another job still needs. <i>delete data of the job</i> below does the "
+                   "same for a job that is already finished.</small>"),
             stage, self.s_stage,
             W.HTML("<hr><b>Submit directly</b><br>The password is used for this login only; it is not stored. The server "
                    "that runs this dashboard must be able to reach the login node."),
@@ -1337,7 +1343,7 @@ class App:
         if raw and not three and self.state is not None:                    # what was found here is used on the cluster, too
             s.beam = tuple(self.state.centres.mean(0))
             s.basis = tuple(map(tuple, self.state.basis))
-        return jb.make_config(name, fr.crystal, fr.zone, fr.gx, self.m_t.value, mo, fo, runs, search=search,
+        return jb.make_config(name, fr.crystal, fr.zone, fr.gx, self.m_t.value, mo, fo, runs, search=search, cleanup=self.h_clean.value,
                               data=dict(files=[dict(upload_id=u, path=p) for u, p in self.sources]) if raw else None,
                               extraction=s if raw else None, intensities=None if raw else "intensities.npz", slurm=sl,
                               extraction3d=self.settings3d() if three else None,
@@ -1412,6 +1418,13 @@ class App:
 
     def _cancel(self):
         self._say(self.s_ssh, self._login().cancel(self.h_name.value.strip()) or "no jobs to cancel")
+
+    def _clean(self):
+        c = self._login()
+        self.task_hpc.progress(.3, "comparing the results with those in NOMAD")
+        self.h_out.value = out = c.clean(self.h_name.value.strip())
+        last = out.strip().splitlines()[-1] if out.strip() else "no answer"
+        self._say(self.s_ssh, last, "nothing was deleted" not in last)
 
     def _logout(self):
         if self.cluster is not None:

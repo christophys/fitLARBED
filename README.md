@@ -195,6 +195,14 @@ GPU yet.
    With several starts as a particle swarm, the fits inform each other while they run at the same time.
    `./submit.sh` in `~/fitlarbed_jobs/<job>` continues after a crash or time limit.
 
+**Space on the cluster.** With *free the space on the cluster afterwards* (tab 4, on by default), the last step of the job reads every
+result file back from NOMAD and compares it with the one on the cluster, byte by byte; a file that is missing or different is sent
+again. Only if all fits are finished and all files are identical, these are deleted on the cluster: raw data, intensities, fits with their
+checkpoints, report. Settings, scripts, code and logs stay, as do raw data that another job has not extracted yet. Otherwise
+nothing is deleted, and the log of the report says why. For a job that is already finished (also one of an older version), use *delete
+data of the job* in tab 4. A finished job is not computed again unless its settings change. The Python environment (several
+GB, `~/venvs/fitlarbed` by default) stays for the next job; delete it by hand if you do not need it any more.
+
 The start script makes the Python environment on the cluster once. It needs Python 3.10 to 3.13; if the cluster has none, Python 3.12 is
 installed in `~/fitlarbed_jobs/_python` (with `uv`, from PyPI and GitHub). An older environment at the same place is moved aside, not deleted.
 

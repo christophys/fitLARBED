@@ -140,7 +140,18 @@ def test_dashboard_to_cluster_and_back(cluster, tmp_path):
     assert "report complete" in a.s_res.value and len(a.i_res.value) > 1000
     click(a, "queue and log")
     assert "report" in a.h_out.value
-    assert jb.todo(jb.load_config(str(job / "config.json"))) == ""
+    out = "\n".join(p.read_text() for p in (job / "logs").glob("report*"))
+    assert "identical" in out and "deleted here" in out, out                       # space on the cluster is free again
+    assert not (job / "runs").exists() and not (job / "intensities.npz").exists() and not (job / "report").exists()
+    assert not [p for p in (home / "fitlarbed_jobs" / "_data").rglob("*") if p.is_file()]
+    assert (job / "config.json").exists() and (job / "logs").exists()
+    assert all("raw data/" + f.name in nomad.uploads["U1"] for f in files)          # the originals are untouched
+    n = (home / "count").read_text()
+    click(a, "2. log in and submit")                                               # the same job again: nothing to do
+    assert "is finished" in a.h_out.value and (home / "count").read_text() == n, a.h_out.value
+    assert not (job / "runs").exists() and not (job / "intensities.npz").exists()
+    click(a, "delete data of the job")
+    assert "deleted before" in a.s_ssh.value, a.s_ssh.value
     click(a, "log out")
     assert a.cluster is None
     b = App(work_dir=str(tmp_path / "other"))                                      # a new session without the raw data
@@ -151,6 +162,87 @@ def test_dashboard_to_cluster_and_back(cluster, tmp_path):
     assert "loaded from NOMAD" in b.s_ext.value, b.s_ext.value
     assert np.allclose(b.frame().crystal.cell, a.frame().crystal.cell) and np.allclose(b.frame().zone, a.frame().zone)
     assert np.allclose(b.frame().gx, a.frame().gx) and b.h_src.value == "npz" and b.job_config()["intensities"]
+
+
+def finished_job(base, nomad, name="j", chunk_mb=.0625, n=2):
+    """Job folder as it is after the report, results and raw data in NOMAD."""
+    d, up = base / name, nomad.uploads["U1"]
+    c = dict(name=name, fit={}, intensities=None, runs=[dict(start="kinematic", seed=k) for k in range(n)], slurm={},
+             data=dict(files=[dict(upload_id="U1", path="raw/a b.h5")]),
+             nomad=dict(api=nomad.url, upload_id="U1", folder="hpc_jobs/" + name, chunk_mb=chunk_mb))
+    raw = base / "_data" / "U1" / "raw" / "a b.h5"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    raw.write_bytes(b"r" * 5000)
+    up["raw/a b.h5"] = raw.read_bytes()
+    rng = np.random.default_rng(0)
+    top = f"hpc_jobs/{name}/results/"
+    api = nh.Api(nomad.url, TOKEN, retries=1)
+    for k in range(n):
+        r = d / "runs" / nh.run_name(c, k)
+        r.mkdir(parents=True)
+        (r / "fit.npz").write_bytes(rng.bytes(200000))                             # sent in parts
+        (r / "status.json").write_text("{}"), (r / "done").touch(), (r / "fit.npz.opt").write_bytes(b"o" * 99)
+        nh.push(api, "U1", [(str(r / f), f) for f in ("fit.npz", "status.json")], top + "runs/" + r.name, chunk_mb)
+    (d / "report").mkdir(), (d / "data").mkdir(), (d / "logs").mkdir()
+    (d / "report" / "summary.json").write_text("{}")
+    (d / "intensities.npz").write_bytes(b"i" * 300)
+    nh.push(api, "U1", [(str(d / "report" / "summary.json"), "summary.json"), (str(d / "intensities.npz"), "intensities.npz")],
+            top, chunk_mb)
+    os.symlink(raw, d / "data" / "a b.h5")
+    (d / "data" / "own.h5").write_text("own")
+    (d / ".nomad_token").write_text(TOKEN)
+    (d / "config.json").write_text(json.dumps(c))
+    return d, raw, c
+
+
+def tree(d):
+    return sorted(str(p) for p in d.rglob("*"))
+
+
+def test_data_on_the_cluster_are_deleted_only_when_confirmed(tmp_path):
+    nomad, out = MockNomad(), []
+    d, raw, c = finished_job(tmp_path / "fitlarbed_jobs", nomad)
+    up, before = nomad.uploads["U1"], tree(tmp_path)
+    run = d / "runs" / nh.run_name(c, 1)
+    # a fit is not finished
+    (run / "done").unlink()
+    assert nh.clean(str(d), out.append) is None and "1 of 2 fits" in out[-1]
+    (run / "done").touch()
+    # NOMAD cannot be reached / refuses the token
+    (d / ".nomad_token").write_text("wrong")
+    assert nh.clean(str(d), out.append) is None and "could not be checked" in out[-1], out
+    (d / ".nomad_token").write_text(TOKEN)
+
+    # NOMAD holds something else of the same size, and sending it again does not help
+    class Broken(nh.Api):
+        def read(self, upload_id, path, offset=None, length=None):
+            b = super().read(upload_id, path, offset, length)
+            return b"x" + b[1:] if path.endswith("part0001") else b
+    assert nh.clean(str(d), out.append, Broken(nomad.url, TOKEN, retries=1)) is None and "differs" in out[-1]
+    assert tree(tmp_path) == before
+    # a damaged and a missing result are sent again, then everything is deleted
+    p = [k for k in up if k.endswith("part0001")][0]
+    good, up[p] = up[p], bytes(255 - x for x in up[p])
+    del up["hpc_jobs/j/results/summary.json"]
+    assert nh.clean(str(d), out.append) > 400000, out
+    assert up[p] == good and "hpc_jobs/j/results/summary.json" in up
+    assert sorted(p.name for p in d.iterdir()) == [".nomad_token", "cleaned.json", "config.json", "data", "logs"]
+    assert [p.name for p in (d / "data").iterdir()] == ["own.h5"]                   # not from here: stays
+    assert not raw.exists() and up["raw/a b.h5"] and nh.finished(str(d))
+    c["fit"] = dict(epochs=7)                                                      # other settings: a new job
+    (d / "config.json").write_text(json.dumps(c))
+    assert not nh.finished(str(d))
+
+
+def test_raw_data_of_another_job_are_kept(tmp_path):
+    nomad, out, base = MockNomad(), [], tmp_path / "fitlarbed_jobs"
+    d, raw, c = finished_job(base, nomad)
+    e, _, _ = finished_job(base, nomad, "k")
+    (e / "intensities.npz").unlink()                                               # k has not extracted them yet
+    assert nh.clean(str(d), out.append) and raw.exists() and any("the job k" in o for o in out)
+    (e / "intensities.npz").write_bytes(b"i" * 300)
+    nomad.uploads["U1"]["raw/a b.h5"] = b"other"                                   # no longer the same in NOMAD
+    assert nh.clean(str(e), out.append) and raw.exists() and any("same size" in o for o in out)
 
 
 def test_stored_intensities_come_back_with_the_crystal(tmp_path):

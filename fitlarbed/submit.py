@@ -217,6 +217,17 @@ class Cluster:
                         "[ -n \"$f\" ] && echo \"== $f\" && tail -n 15 \"$f\" || true".format(j=job))
         return (q.strip() or "(no jobs in the queue)") + ("\n" + l.strip() if l.strip() else "")
 
+    def clean(self, job):
+        """Delete data and results of a finished job on the cluster after they were read back from NOMAD.  The program is
+        sent along, so that this also works for jobs of older versions."""
+        job = re.sub(r"[^A-Za-z0-9_\-]", "_", job)
+        with open(nomad_hpc.__file__, "rb") as f:
+            code = f.read().replace(b"\r\n", b"\n")
+        rc, out = self.run("cd ~/fitlarbed_jobs/{j} && python3 - clean .".format(j=job), code, 3600)
+        if rc:
+            raise SubmitError("the data were not deleted: " + out[-400:])
+        return out
+
     def cancel(self, job):
         job = re.sub(r"[^A-Za-z0-9_\-]", "_", job)
         return self.run("cd ~/fitlarbed_jobs/{j} && [ -s jobs.txt ] && scancel $(cat jobs.txt) && echo cancelled "

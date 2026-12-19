@@ -8,6 +8,7 @@ config.json holds everything (crystal, data files in NOMAD, extraction, model, f
     python -m fitlarbed.job fit config.json --run K      one start (K from SLURM_ARRAY_TASK_ID); resumes
     python -m fitlarbed.job report config.json           comparison of all runs, figure, pushed to NOMAD
     python -m fitlarbed.job push config.json             push results that could not be sent from a compute node
+    python -m fitlarbed.job clean config.json            delete data and results here once NOMAD has them
     python -m fitlarbed.job local config.json            everything in this process (tests, small jobs)
 
 All runs differ in start values (known structure, kinematic magnitudes with random phases, ...) and seeds; the report
@@ -28,6 +29,7 @@ import numpy as np
 
 from . import crystal as cr
 from .files import load_npz, replace, write_text
+from .nomad_hpc import run_name
 
 SLURM_DEFAULTS = dict(partition="gpu_a100", account="", gres="gpu:1", cpus=8, mem="32G", time_fit="04:00:00",
                       time_extract="02:00:00", partition_extract="", max_parallel=4, modules="", email="",
@@ -65,6 +67,10 @@ export PYTHONPATH="$PWD/code${{PYTHONPATH:+:$PYTHONPATH}}"
 if [ -s jobs.txt ] && squeue -h -j "$(paste -sd, jobs.txt)" 2>/dev/null | grep -q .; then
   echo "jobs of this folder are still in the queue: $(paste -sd' ' jobs.txt)"; exit 0
 fi
+if python nomad_hpc.py finished; then
+  echo "this job is finished: its results are in NOMAD, its data here were deleted (delete cleaned.json to repeat it)"; exit 0
+fi
+rm -f cleaned.json
 python -m fitlarbed.job push config.json || true
 : > jobs.txt
 DEP=""
@@ -85,16 +91,17 @@ echo "submitted report: $J"
 
 # ---------------------------------------------------------------------------------------------- configuration
 def make_config(name, crystal, zone, gx, thickness, model, fit, runs, data=None, extraction=None, intensities=None,
-                slurm=None, nomad=None, frame=None, extraction3d=None, search="many"):
+                slurm=None, nomad=None, frame=None, extraction3d=None, search="many", cleanup=False):
     """data: dict(files=[dict(upload_id, path)]) for raw data that the cluster pulls from NOMAD, or intensities: name
     of an .npz in the job folder.  runs: list of dicts that override the fit options (start, seed, g_data, ...);
     "structure_scale" multiplies the start values of a known structure, "thickness" the start thickness.  search: "many"
-    (independent runs) or "swarm" (the runs inform each other, except starts from the known structure; search.py)."""
+    (independent runs) or "swarm" (the runs inform each other, except starts from the known structure; search.py).  cleanup: delete data and results on
+    the cluster when all fits are finished and the results have been read back from NOMAD."""
     d = lambda o: asdict(o) if hasattr(o, "__dataclass_fields__") else dict(o or {})
     return dict(version=1, name=name, crystal=crystal.to_dict(), zone=list(map(float, zone)), gx=list(map(float, gx)),
                 thickness=float(thickness), data=data, extraction=d(extraction) if extraction is not None else None,
                 frame=frame, extraction3d=d(extraction3d) if extraction3d is not None else None,
-                intensities=intensities, model=d(model), fit=d(fit), runs=list(runs), search=search,
+                intensities=intensities, model=d(model), fit=d(fit), runs=list(runs), search=search, cleanup=bool(cleanup),
                 slurm=dict(SLURM_DEFAULTS, **(slurm or {})), nomad=nomad)
 
 
@@ -152,7 +159,7 @@ def export(job_dir, cfg, intensities=None):
     for fn, suffix, t, lines, cmd in (
             ("extract.slurm", "_extract", s["time_extract"], cpu, "python -m fitlarbed.job extract config.json"),
             ("fit.slurm", "_fit", s["time_fit"], gpu, "srun python -m fitlarbed.job fit config.json"),
-            ("report.slurm", "_report", "00:20:00", cpu + mail, "python -m fitlarbed.job report config.json")):
+            ("report.slurm", "_report", "01:00:00", cpu + mail, "python -m fitlarbed.job report config.json")):
         write_text(os.path.join(job_dir, fn), HEAD.format(suffix=suffix, time=t, lines=lines, **h) + cmd + "\n")
     write_text(os.path.join(job_dir, "submit.sh"), SUBMIT.format(venv=venv, modules=mods, max_parallel=int(s["max_parallel"])))
     os.chmod(os.path.join(job_dir, "submit.sh"), 0o755)
@@ -248,11 +255,6 @@ def run_extract(c, log=print):
     r.save(out + ".part.npz")
     replace(out + ".part.npz", out)
     push(c, [out], log=log)
-
-
-def run_name(c, k):
-    r = c["runs"][k]
-    return f"{k:02d}_{r.get('label') or r.get('start', c['fit'].get('start', ''))}_s{r.get('seed', 0)}"
 
 
 def run_fit(c, k, log=print, device=None, epochs=None):
@@ -406,6 +408,16 @@ def run_report(c, log=print):
     return rows
 
 
+def clean(c, log=print):
+    """Free the space on the cluster; see nomad_hpc.clean."""
+    from . import nomad_hpc as nh
+    push_pending(c, log)
+    try:
+        return nh.clean(c["_dir"], log)
+    except (OSError, ValueError, KeyError) as e:
+        log(f"data on the cluster not deleted completely: {e}")
+
+
 def todo(c):
     """Runs without a result as SLURM array specification, e.g. "0,2,3"."""
     return ",".join(str(k) for k in range(len(c["runs"])) if not os.path.exists(_p(c, "runs", run_name(c, k), "done")))
@@ -413,7 +425,7 @@ def todo(c):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m fitlarbed.job")
-    ap.add_argument("command", choices=["extract", "fit", "report", "push", "todo", "local"])
+    ap.add_argument("command", choices=["extract", "fit", "report", "push", "todo", "clean", "local"])
     ap.add_argument("config")
     ap.add_argument("--run", type=int, default=int(os.environ.get("SLURM_ARRAY_TASK_ID", 0)))
     ap.add_argument("--epochs", type=int)
@@ -424,7 +436,10 @@ def main(argv=None):
     elif a.command == "fit":
         run_fit(c, a.run, epochs=a.epochs)
     elif a.command == "report":
-        run_report(c)
+        if run_report(c) and c.get("cleanup"):
+            clean(c)
+    elif a.command == "clean":
+        clean(c)
     elif a.command == "push":
         push_pending(c)
     elif a.command == "todo":

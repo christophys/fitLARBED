@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -414,6 +415,12 @@ req = urllib.request.Request(url, headers={{"Authorization": "Bearer " + tok}})
 open("nomad_hpc.py", "wb").write(urllib.request.urlopen(req, timeout=600).read())
 PYEOF
 "$PY" nomad_hpc.py fetch-job --api "$API" --upload "$UPLOAD" --folder "$FOLDER" --dest . --chunk-mb "$CHUNK_MB"
+if "$PY" nomad_hpc.py finished; then
+  rm -f intensities.npz                       # was fetched again a moment ago
+  echo "fitlarbed: this job is finished, its results are in NOMAD ($FOLDER/results) and its data here were deleted."
+  echo "  To repeat it, use another job name, or delete $JOBDIR/cleaned.json and submit again."
+  exit 0
+fi
 "$PY" nomad_hpc.py fetch-data --api "$API" --upload "$UPLOAD" --dest "$BASE/_data" --chunk-mb "$CHUNK_MB"
 VENV="{venv}"
 good() {{ "$1" -c 'import sys; sys.exit(not (3, 10) <= sys.version_info[:2] <= (3, 13))' 2>/dev/null; }}
@@ -454,6 +461,7 @@ PYEOF
     export UV_PYTHON_INSTALL_DIR="$BASE/_python" UV_CACHE_DIR="$BASE/_python/cache" UV_PYTHON_PREFERENCE=only-managed
     if [ -x "$BASE/_python/uv" ] && "$BASE/_python/uv" python install --no-bin 3.12; then
       NEW=$("$BASE/_python/uv" python find 3.12)
+      rm -rf -- "$BASE/_python/cache"
     fi
   fi
   if [ -z "$NEW" ] || ! good "$NEW"; then
@@ -469,7 +477,7 @@ set +u; source "$VENV/bin/activate"; set -u
 if ! python -c "import numpy, scipy, h5py, matplotlib, torch" 2>/dev/null; then
   echo "fitlarbed: installing numpy, scipy, h5py, matplotlib and torch (several GB, takes a few minutes)"
   python -m pip install --quiet --upgrade pip
-  python -m pip install --quiet numpy scipy h5py matplotlib {torch}
+  python -m pip install --quiet --no-cache-dir numpy scipy h5py matplotlib {torch}
 fi
 sed -i 's/\r$//' ./*.sh ./*.slurm              # line ends of Windows
 chmod +x submit.sh
@@ -528,6 +536,183 @@ def fetch_data(api, default_upload, config, dest, chunk_mb=DEFAULT_CHUNK_MB, pro
     return out
 
 
+# ---------------------------------------------------------------------------------------------- free space on the cluster
+CLEANED = "cleaned.json"
+
+
+def run_name(c, k):
+    r = c["runs"][k]
+    return "%02d_%s_s%s" % (k, r.get("label") or r.get("start", c["fit"].get("start", "")), r.get("seed", 0))
+
+
+def _settings(c):
+    """Checksum of everything in the configuration that changes the results."""
+    d = {k: v for k, v in c.items() if k not in ("slurm", "nomad", "cleanup") and not k.startswith("_")}
+    return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()
+
+
+def finished(job_dir="."):
+    """True if this job, with the same settings, was finished and its data were deleted here."""
+    try:
+        with open(os.path.join(job_dir, CLEANED)) as f, open(os.path.join(job_dir, "config.json")) as g:
+            return json.load(f)["settings"] == _settings(json.load(g))
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def same_in_nomad(api, upload_id, path, local, chunk_mb=DEFAULT_CHUNK_MB):
+    """Reads the file back from NOMAD (or its parts) and compares it with the local one, byte by byte."""
+    step = max(1 << 16, int(float(chunk_mb) * (1 << 20)))
+    size = api.stat(upload_id, path)
+    if size is not None:
+        pieces = [(path, size)]
+    else:
+        if api.stat(upload_id, path + MANIFEST) is None:
+            return False
+        man = json.loads(api.read(upload_id, path + MANIFEST).decode())
+        base = path.rsplit("/", 1)[0] + "/" if "/" in path else ""
+        pieces = [(base + p, api.stat(upload_id, base + p)) for p in man["parts"]]
+    if any(s is None for _p, s in pieces) or sum(s for _p, s in pieces) != os.path.getsize(local):
+        return False
+    with open(local, "rb") as f:
+        for p, s in pieces:
+            at = 0
+            while at < s:
+                n = min(step, s - at)
+                if api.read(upload_id, p, at, n) != f.read(n):
+                    return False
+                at += n
+    return True
+
+
+def clean(job_dir, log=print, api=None, queue=False):
+    """Delete input data and results of a finished job here, after every result was read back from NOMAD and found equal.
+    Settings, scripts, code and logs stay.  Nothing is deleted if a fit is missing or a result differs.  Raw data that
+    another job has not extracted yet are kept.  Returns the number of bytes freed, None if everything was kept."""
+    job_dir = os.path.realpath(job_dir)
+    j = lambda *a: os.path.join(job_dir, *a)
+    with open(j("config.json")) as f:
+        c = json.load(f)
+    nm = c.get("nomad")
+
+    def keep(why):
+        log("nothing was deleted: " + why)
+        return None
+    if not nm:
+        return keep("the job has no NOMAD project")
+    if finished(job_dir) and not os.path.isdir(j("runs")):
+        log("the data of this job were deleted before")
+        return 0
+    if queue and os.path.isfile(j("jobs.txt")):
+        with open(j("jobs.txt")) as f:
+            ids = ",".join(f.read().split())
+        if ids:
+            p = subprocess.Popen(["squeue", "-h", "-j", ids], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if p.communicate()[0].strip():
+                return keep("jobs of this folder are still in the queue")
+    names = [run_name(c, k) for k in range(len(c["runs"]))]
+    miss = [n for n in names if not os.path.isfile(j("runs", n, "done"))]
+    if miss:
+        return keep("%d of %d fits are not finished (%s)" % (len(miss), len(names), ", ".join(miss[:4])))
+    if not os.path.isfile(j("report", "summary.json")):
+        return keep("the report is missing")
+    if api is None:
+        try:
+            with open(j(".nomad_token")) as f:
+                api = Api(nm["api"], f.read().strip(), log=log, retries=3)
+        except OSError:
+            return keep("the NOMAD token of the job is missing; store and submit the job again")
+    up, top, mb = nm["upload_id"], nm["folder"].strip("/"), nm.get("chunk_mb", DEFAULT_CHUNK_MB)
+    # ---- 1. every result has to be in NOMAD
+    res = [(j("runs", n, f), top + "/results/runs/" + n) for n in names for f in ("fit.npz", "status.json")]
+    res += [(j("report", f), top + "/results") for f in sorted(os.listdir(j("report")))]
+    if os.path.isfile(j("intensities.npz")):
+        res.append((j("intensities.npz"), top if c.get("intensities") else top + "/results"))
+    try:
+        for p, folder in res:
+            if not os.path.isfile(p):
+                return keep("%s is missing here" % os.path.relpath(p, job_dir))
+            name = os.path.basename(p)
+            if not same_in_nomad(api, up, folder + "/" + name, p, mb):
+                log("%s is not (or not completely) in NOMAD, sending it again" % os.path.relpath(p, job_dir))
+                push(api, up, [(p, name)], folder, mb)
+                if not same_in_nomad(api, up, folder + "/" + name, p, mb):
+                    return keep("%s in NOMAD differs from the one here" % os.path.relpath(p, job_dir))
+        log("all %d result files were read back from NOMAD and are identical" % len(res))
+        # ---- 2. raw data: still in NOMAD, and not needed by another job
+        base, raw = os.path.dirname(job_dir), []
+        store = os.path.realpath(os.path.join(base, "_data"))
+        want = {}
+        for o in sorted(os.listdir(base)):
+            q = os.path.join(base, o)
+            if os.path.realpath(q) == job_dir or not os.path.isfile(os.path.join(q, "config.json")):
+                continue
+            if os.path.isfile(os.path.join(q, "intensities.npz")) or finished(q):
+                continue
+            try:
+                with open(os.path.join(q, "config.json")) as f:
+                    d = json.load(f)
+                for x in (d.get("data") or {}).get("files") or []:
+                    want[(x.get("upload_id") or (d.get("nomad") or {}).get("upload_id"), x["path"].strip("/"))] = o
+            except (OSError, ValueError, KeyError):
+                return keep("the settings of the job %s cannot be read; it may need the same data" % o)
+        kept = {}
+        for x in (c.get("data") or {}).get("files") or []:
+            u, path = x.get("upload_id") or up, x["path"].strip("/")
+            p = os.path.realpath(os.path.join(store, u, *path.split("/")))
+            if not p.startswith(store + os.sep) or not os.path.isfile(p):
+                continue
+            if (u, path) in want:
+                kept.setdefault(want[(u, path)], []).append(p)
+            elif api.stat(u, path) != os.path.getsize(p):
+                kept.setdefault("", []).append(p)
+            else:
+                raw.append(p)
+    except (TransferError, ValueError, KeyError) as e:
+        return keep("the results could not be checked in NOMAD (%s)" % e)
+    for o, v in sorted(kept.items()):
+        log("%d raw data file(s) kept: " % len(v) + ("the job %s has not extracted them yet" % o if o else
+                                                     "not found in NOMAD with the same size"))
+    # ---- 3. delete
+    free = [0]
+
+    def drop(p):
+        if os.path.islink(p):
+            os.remove(p)
+        elif os.path.isfile(p):
+            n = os.path.getsize(p)
+            os.remove(p)
+            free[0] += n
+    with open(j(CLEANED), "w") as f:
+        json.dump(dict(settings=_settings(c), time=time.strftime("%Y-%m-%d %H:%M:%S"), results=top + "/results",
+                       upload_id=up), f, indent=1)
+    for d in ("runs", "report", "swarm", "unsent"):
+        for root, dirs, files in os.walk(j(d), topdown=False):
+            for n in files + [q for q in dirs if os.path.islink(os.path.join(root, q))]:
+                drop(os.path.join(root, n))
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+    if os.path.isdir(j("data")):
+        for n in os.listdir(j("data")):
+            if os.path.islink(j("data", n)):                                     # never files that somebody put there
+                os.remove(j("data", n))
+    for n in os.listdir(job_dir):
+        if n == "intensities.npz" or n.startswith("film.npz") or n.endswith((".partial", ".part.npz")):
+            drop(j(n))
+    for p in raw:
+        drop(p)
+        drop(p + ".partial")
+        d = os.path.dirname(p)
+        while d.startswith(store + os.sep) and not os.listdir(d):
+            os.rmdir(d)
+            d = os.path.dirname(d)
+    log("deleted here: %d result and %d raw data files, %.2f GB freed; the results are in NOMAD, %s/results" % (
+        len(res), len(raw), free[0] / 1e9, top))
+    return free[0]
+
+
 # ---------------------------------------------------------------------------------------------- CLI
 def _token(args):
     if os.environ.get("NOMAD_TOKEN"):
@@ -549,6 +734,12 @@ def _progress():
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["clean"]:                                 # clean <job folder>
+        clean(argv[1] if len(argv) > 1 else ".", queue=True)
+        return 0
+    if argv[:1] == ["finished"]:
+        return 0 if finished(argv[1] if len(argv) > 1 else ".") else 1
     ap = argparse.ArgumentParser(prog="nomad_hpc.py", description="chunked transfers between NOMAD and a cluster")
     ap.add_argument("command", choices=["fetch-job", "fetch-data", "fetch", "push"])
     ap.add_argument("files", nargs="*")
