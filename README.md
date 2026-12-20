@@ -18,7 +18,9 @@ sets can be exchanged through the arrays of intensities.
 
 In Jupyter: `from fitlarbed.app import App; App().ui`
 
-The NOMAD address in tab 1 is that of HU Berlin by default; the environment variable `FITLARBED_NOMAD_API` sets another one. Work on the
+Tab 1 starts with the **data source panel** shared by all NOMAD dashboards of the distribution (`emingest.datasource` from [EMingest](https://github.com/christophys/EMingest)): data from a NOMAD project (by default the NOMAD the dashboard runs in; any other NOMAD with an API token, which is also used for uploading results) at the top, and files from your computer below (drag and drop, any size, optionally stored in a folder of the NOMAD project), with collapsible explanations.
+
+The NOMAD address in tab 1 is that of HU Berlin by default (inside NOMAD: that NOMAD); the environment variable `FITLARBED_NOMAD_API` sets another one. Work on the
 data, storing and running cluster jobs, and showing results can run at the same time. Tab 3 has instructions at its end.
 
 | Tab | What it does |

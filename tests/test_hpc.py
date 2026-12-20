@@ -106,10 +106,11 @@ def test_dashboard_to_cluster_and_back(cluster, tmp_path):
     for f in files:
         nomad.uploads["U1"]["raw data/" + f.name] = f.read_bytes()
     a = App(work_dir=str(tmp_path / "work"), server_mode=True)
-    a.w_url.value, a.w_token.value, a.w_upload.value, a.w_folder.value = nomad.url, TOKEN, "U1", "raw data"
-    click(a, "show folder")
-    a.w_files.value = [v for _, v in a.w_files.options if v[0] == "file"]
-    click(a, "open selected files")
+    assert a.source.connect(url=nomad.url, token=TOKEN)          # tab 1: NOMAD, token, project, file tree
+    a.source.select_project("U1")
+    assert a.w_url.value == nomad.url and a.w_token.value == TOKEN and a.w_upload.value == "U1"
+    a.source.tree.w_list.value = ("raw data",)                    # a folder: all its files
+    click(a, "open the selected files")
     assert "patterns" in a.s_data.value, a.s_data.value
     a.w_gmax.value, a.w_rin.value, a.w_ring.value, a.w_step.value, a.w_facets.value = 1.4, 5, 5, 2, ""
     click(a, "preview")

@@ -2,71 +2,37 @@
 # Copyright (c) 2026 Christoph T. Koch
 """Solara page of the NOMAD dashboard: the fitLARBED app with the user's NOMAD session (``Authorization`` cookie of the
 NOMAD GUI), so that no app token is needed.  Every session has its own working folder, removed at its end."""
-import html
 import os
 import shutil
 import tempfile
 import time
-import urllib.parse
 
 import ipywidgets as W
 import solara
 
+from emingest.datasource import _h, nomad_token, public_api_url  # noqa: F401  (_h: used below)
+from emingest.datasource import api_candidates as _api_candidates
 from fitlarbed.app import App
-from fitlarbed.nomad import NomadClient, NomadError
-
-
-def nomad_token(cookies):
-    raw = (cookies or {}).get("Authorization") or ""
-    if isinstance(raw, (list, tuple)):
-        raw = raw[0] if raw else ""
-    tok = urllib.parse.unquote(str(raw)).strip()
-    return tok[7:].strip() if tok.lower().startswith("bearer ") else tok
-
-
-def _h(headers, key):
-    v = (headers or {}).get(key) or (headers or {}).get(key.lower())
-    return (v[0] if isinstance(v, (list, tuple)) and v else v) or ""
 
 
 def api_candidates(headers, root_path):
-    out = []
-    env = os.environ.get("FITLARBED_NOMAD_API")
-    if env:
-        out.append(env.rstrip("/"))
-    base = (root_path or "").split("/dashboards/")[0].rstrip("/")
-    host = _h(headers, "x-forwarded-host") or _h(headers, "host")
-    proto = _h(headers, "x-forwarded-proto") or "http"
-    if host:
-        out.append(f"{proto.split(',')[0].strip()}://{host.split(',')[0].strip()}{base}/api/v1")
-    try:
-        from nomad.config import config
-        out.append(config.api_url(ssl=False, api_host="localhost").rstrip("/") + "/v1")
-        out.append(config.api_url().rstrip("/") + "/v1")
-    except Exception:  # noqa: BLE001
-        pass
-    return list(dict.fromkeys(out))
+    """API URLs of this NOMAD (``FITLARBED_NOMAD_API``, the app inside the server, the URL of the browser, the
+    configuration): see :func:`emingest.datasource.api_candidates`."""
+    return _api_candidates(headers, root_path, env_prefix="FITLARBED")
 
 
-def connect(app, token, candidates, banner):
+def connect(app, token, candidates, banner, public_url=None):
+    """Tab 1 (data source panel): "this NOMAD" with the login of the NOMAD GUI."""
+    ok = app.source.use_this_nomad(token, candidates, public_url)
     if not token:
-        banner.value = "<small>Not signed in to NOMAD: open the dashboard from the NOMAD GUI, or enter an app token in " \
-                       "tab 1.</small>"
-        return
-    err = ""
-    for url in candidates:
-        try:
-            NomadClient(url, token, timeout=10).me()
-        except NomadError as e:
-            err = str(e)
-            continue
-        app.w_url.value, app.w_token.value, banner.value = url, token, ""
-        try:
-            app._projects()
-        except NomadError:
-            pass
-        return
-    banner.value = f"<small style='color:#b26a00'>NOMAD API not reachable from the app: {html.escape(err)}</small>"
+        banner.value = "<small>Not signed in to NOMAD: open the dashboard from the NOMAD GUI, or enter an app token " \
+                       "in tab 1.</small>"
+    elif not ok:
+        banner.value = f"<small style='color:#b26a00'>NOMAD API not reachable from the app: " \
+                       f"{app.source.w_conn.value}</small>"
+    else:
+        banner.value = ""
+    return ok and bool(token)
 
 
 def is_secure(headers):
@@ -146,7 +112,7 @@ def make_app(cookies=None, headers=None, root_path=None, work_dir=None):
               allowed_hosts=split("FITLARBED_SSH_ALLOWED"),
               trusted_hosts=dict(v.split("=", 1) for v in split("FITLARBED_SSH_HOSTKEYS") if "=" in v))
     banner = W.HTML()
-    connect(app, nomad_token(cookies), api_candidates(headers, root_path), banner)
+    connect(app, nomad_token(cookies), api_candidates(headers, root_path), banner, public_api_url(headers, root_path))
     app.ui.children = (banner,) + tuple(app.ui.children)
     return app
 

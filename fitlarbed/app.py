@@ -354,27 +354,29 @@ class App:
 
     # ================================================================== 1 data
     def _tab_data(self):
-        self.w_url = _text(os.environ.get("FITLARBED_NOMAD_API") or NOMAD_URLS["hu"], "NOMAD API", width="560px")
-        self.w_token = W.Password(description="app token", style=S, layout=_lay("560px"),
-                                  placeholder="not needed inside NOMAD or for public projects")
-        self.w_upload = _text("", "project (upload ID)", width="560px")
-        self.w_mine = W.Dropdown(options=[("(list your projects)", "")], description="your projects", style=S,
-                                 layout=_lay("560px"))
-        self.w_mine.observe(lambda c: c["new"] and setattr(self.w_upload, "value", c["new"]), "value")
-        self.w_folder = _text("", "folder", width="560px")
-        self.w_files = W.SelectMultiple(options=[], rows=9, layout=_lay("720px"))
-        self.w_files.observe(self._enter_folder, "value")
+        # NOMAD settings used by all tabs; they follow the data source panel below (not shown)
+        self.w_url = W.Text(value=os.environ.get("FITLARBED_NOMAD_API") or NOMAD_URLS["hu"])
+        self.w_token = W.Password()
+        self.w_upload = W.Text()
         self.s_data = W.HTML()
-        b = [self._button("list projects", self._projects, self.s_data, task=self.task_hpc, icon="list"),
-             self._button("show folder", self._browse, self.s_data, task=self.task_hpc, icon="folder-open"),
-             self._button("open selected files", self._open_nomad, self.s_data, "cloud", "primary")]
-        box = [W.HTML("Select the <b>.nxs</b> file(s) of one scan; files that belong together are merged by their frame "
-                      "numbers. The patterns are read from NOMAD on demand."),
-               self.w_url, self.w_token, W.HBox([self.w_mine, b[0]]), self.w_upload, W.HBox([self.w_folder, b[1]]),
-               self.w_files, b[2]]
+        # NOMAD (instance, token, project, file tree) and the user's computer: the panel shared by the dashboards
+        from emingest.datasource import DataSource
+        extra = None
         if not self.server_mode:
-            self.w_local = _text(self.data_dir, "files (wildcards)", width="560px")
-            box.append(W.HBox([self.w_local, self._button("open local files", self._open_local, self.s_data)]))
+            self.w_local = _text(self.data_dir, "files (wildcards)", width="460px")
+            extra = [W.HBox([self.w_local, self._button("open local files", self._open_local, self.s_data)])]
+        self.source = DataSource(
+            what="LARBED scans", server_mode=self.server_mode, work_dir=self.work_dir, default_folder="larbed",
+            default_url=self.w_url.value, open_label="open the selected files", on_nomad=self._open_nomad,
+            on_local=self._open_uploaded, local_extra=extra,
+            open_tooltip="open the selected .nxs file(s) of one scan; the patterns are read from NOMAD on demand",
+            help_html="<p style='margin:2px 0'><b>fitLARBED</b>: select the <b>.nxs</b> file(s) of one scan (or "
+                      "their folder); files that belong together are merged by their frame numbers. Patterns are "
+                      "read from NOMAD on demand. Intensities, cluster jobs and results go into the same project; "
+                      "the GPU cluster (tab 4) reads the raw data from there.</p>")
+        self.source.on_connect.append(self._src_connected)
+        self.source.on_project.append(lambda uid: setattr(self.w_upload, "value", uid or ""))
+        box = [self.source.box]
         self.w_crystal = W.Dropdown(options=list(cr.PRESETS) + ["CIF file"], value="MgO", description="crystal",
                                     style=S, layout=_lay())
         self.w_cif = W.FileUpload(accept=".cif", multiple=False, description="CIF")
@@ -442,36 +444,35 @@ class App:
     def client(self):
         return NomadClient(self.w_url.value, self.w_token.value)
 
-    def _projects(self):
-        u = self.client().uploads()
-        self.w_mine.options = [(f"{len(u)} projects", "")] + [(f"{n or i}", i) for i, n, _ in u]
-        self._say(self.s_data, f"{len(u)} projects")
+    def _src_connected(self, src):
+        self.w_url.value, self.w_token.value = src.url, src.token
 
-    def _browse(self):
-        base = self.w_folder.value.strip("/")
-        items = self.client().listdir(self.w_upload.value.strip(), base)
-        items.sort(key=lambda t: (t[1], t[0].lower()))
-        j = lambda n: f"{base}/{n}" if base else n
-        o = [("⬑ ..", ("dir", "/".join(base.split("/")[:-1])))] if base else []
-        self.w_files.options = o + [(f"{n}   ({(s or 0) / 1e6:.0f} MB)" if f else f"📁 {n}", ("file" if f else "dir", j(n)))
-                                    for n, f, s in items]
-        self._say(self.s_data, f"{len(items)} entries in /{base}")
-
-    def _enter_folder(self, c):
-        if len(c["new"]) == 1 and c["new"][0][0] == "dir":
-            self.w_folder.value = c["new"][0][1]
-            self.task_hpc.run(self._browse, lambda e: self._say(self.s_data, e, False))
-
-    def _open_nomad(self):
-        files = [p for k, p in self.w_files.value if k == "file"]
+    def _open_nomad(self, sel):
+        """Files chosen in the tree of tab 1: read from NOMAD on demand."""
+        files = [p for p in sel.paths if p.lower().endswith((".nxs", ".h5", ".hdf5"))]
         if not files:
-            raise ValueError("select one or more .nxs files")
-        cl, up = self.client(), self.w_upload.value.strip()
-        src = []
-        for i, p in enumerate(files):
-            self.task.progress(i / len(files), "opening " + p.split("/")[-1])
-            src.append(RemoteFile(cl, up, p, block_size=2 << 20, max_blocks=48))
-        self._set(LarbedData(src, [p.split("/")[-1] for p in files]), [(up, p) for p in files])
+            raise ValueError("select one or more .nxs files (or their folder)")
+        up = sel.upload_id
+        self.w_upload.value = up
+
+        def work():
+            cl = self.client()
+            src = []
+            for i, p in enumerate(files):
+                self.task.progress(i / len(files), "opening " + p.split("/")[-1])
+                src.append(RemoteFile(cl, up, p, block_size=2 << 20, max_blocks=48))
+            self._set(LarbedData(src, [p.split("/")[-1] for p in files]), [(up, p) for p in files])
+        self.task.run(work, lambda e: self._say(self.s_data, e, False))
+
+    def _open_uploaded(self, paths, stored):
+        """Files transferred from the user's computer (and perhaps stored in the NOMAD project)."""
+        files = [p for p in paths if p.lower().endswith((".nxs", ".h5", ".hdf5"))]
+        if not files:
+            self._say(self.s_data, "no .nxs files among the uploaded ones", False)
+            return
+        src = [(stored[os.path.abspath(p)]["upload_id"], stored[os.path.abspath(p)]["path"])
+               if os.path.abspath(p) in stored else ("", p) for p in files]
+        self.task.run(lambda: self._set(LarbedData(files), src), lambda e: self._say(self.s_data, e, False))
 
     def _open_local(self):
         import glob
@@ -853,9 +854,12 @@ class App:
         self._say(self.s_ext, f"stored in {r['folder']} of project {r['upload_id']}")
 
     def _target(self):
+        """The NOMAD project of tab 1 (created now if "new project" is chosen there)."""
         t = self.w_upload.value.strip()
+        if not t and self.source.signed_in:
+            t = self.source.ensure_project("fitLARBED")
         if not t:
-            raise ValueError("enter the NOMAD project in tab 1")
+            raise ValueError("choose the NOMAD project in tab 1")
         return t
 
     # ================================================================== 3 model and fit
