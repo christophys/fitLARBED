@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -296,7 +297,9 @@ def stack_figure(r, most=14):
 
 class App:
     def __init__(self, data_dir=None, work_dir=None, server_mode=False, secure=True, allowed_hosts=None,
-                 trusted_hosts=None):
+                 trusted_hosts=None, cookies=None):
+        from emingest.browserstore import BrowserStore
+        self.store = BrowserStore(cookies)  # settings remembered in the browser (never tokens or passwords)
         self.data_dir = os.path.abspath(data_dir or os.getcwd())
         self.work_dir = os.path.abspath(work_dir or "fitlarbed_results")
         os.makedirs(self.work_dir, exist_ok=True)
@@ -374,8 +377,7 @@ class App:
                       "their folder); files that belong together are merged by their frame numbers. Patterns are "
                       "read from NOMAD on demand. Intensities, cluster jobs and results go into the same project; "
                       "the GPU cluster (tab 4) reads the raw data from there.</p>")
-        self.source.on_connect.append(self._src_connected)
-        self.source.on_project.append(lambda uid: setattr(self.w_upload, "value", uid or ""))
+        # the NOMAD settings w_url / w_token / w_upload follow the results block of tab 4 (emingest.target)
         box = [self.source.box]
         self.w_crystal = W.Dropdown(options=list(cr.PRESETS) + ["CIF file"], value="MgO", description="crystal",
                                     style=S, layout=_lay())
@@ -444,8 +446,15 @@ class App:
     def client(self):
         return NomadClient(self.w_url.value, self.w_token.value)
 
-    def _src_connected(self, src):
-        self.w_url.value, self.w_token.value = src.url, src.token
+    def _target_changed(self, t):
+        """NOMAD and project of the results (tab 4: those of tab 1, or others): used for intensities, jobs and
+        results."""
+        self.w_url.value, self.w_token.value = t.url or self.w_url.value, t.token or ""
+        self.w_upload.value = "" if t.new_project else (t.upload_id or "")
+
+    def _jobs_folder(self):
+        """Folder of the cluster jobs in the project of the results (tab 4; default hpc_jobs)."""
+        return self.target.folder or "hpc_jobs"
 
     def _open_nomad(self, sel):
         """Files chosen in the tree of tab 1: read from NOMAD on demand."""
@@ -453,10 +462,9 @@ class App:
         if not files:
             raise ValueError("select one or more .nxs files (or their folder)")
         up = sel.upload_id
-        self.w_upload.value = up
 
         def work():
-            cl = self.client()
+            cl = NomadClient(sel.client.url, sel.client.token)  # the NOMAD of tab 1
             src = []
             for i, p in enumerate(files):
                 self.task.progress(i / len(files), "opening " + p.split("/")[-1])
@@ -760,7 +768,7 @@ class App:
     def _find_int(self):
         """Intensities in the project: stored from this tab (fitlarbed/) and extracted by cluster jobs (hpc_jobs/)."""
         cl, up, out = self.client(), self._target(), []
-        for base, subs in (("fitlarbed", ("",)), ("hpc_jobs", ("results/", ""))):
+        for base, subs in (("fitlarbed", ("",)), (self._jobs_folder(), ("results/", ""))):
             try:
                 d = sorted((n for n, f, _ in cl.listdir(up, base) if not f), reverse=True)
             except NomadError as e:
@@ -806,7 +814,7 @@ class App:
             else:
                 nh.download(api, up, path, local, progress=show)
             q = ex.Intensities.load(local)
-            m = re.match(r"(hpc_jobs/[^/]+)/", path)
+            m = re.match(r"(" + re.escape(self._jobs_folder()) + r"/[^/]+)/", path)
             sp = None
             if m and not q.meta.get("specimen") and api.stat(up, m[1] + "/config.json") is not None:     # cluster job
                 c = json.loads(api.read(up, m[1] + "/config.json"))
@@ -854,12 +862,13 @@ class App:
         self._say(self.s_ext, f"stored in {r['folder']} of project {r['upload_id']}")
 
     def _target(self):
-        """The NOMAD project of tab 1 (created now if "new project" is chosen there)."""
+        """The NOMAD project of the results (tab 4; created now if "new project" is chosen)."""
         t = self.w_upload.value.strip()
-        if not t and self.source.signed_in:
-            t = self.source.ensure_project("fitLARBED")
+        if not t and self.target.signed_in:
+            t = self.target.ensure_project(self.target.base or "fitLARBED")
+            self.w_upload.value = t
         if not t:
-            raise ValueError("choose the NOMAD project in tab 1")
+            raise ValueError("choose the NOMAD project of the results (tab 4)")
         return t
 
     # ================================================================== 3 model and fit
@@ -1218,11 +1227,7 @@ class App:
         self.h_seeds = _int(8, "random-phase starts")
         self.h_patt = W.Checkbox(value=True, description="plus one start with zero phases", indent=False)
         self.h_struct = W.Checkbox(value=True, description="plus one start from the known structure", indent=False)
-        self.h_part, self.h_gres = _text(d["partition"], "GPU partition"), _text(d["gres"], "GPUs (gres)")
-        self.h_acc = _text("", "account")
         self.h_time, self.h_par = _text(d["time_fit"], "time per fit"), _int(d["max_parallel"], "fits at the same time")
-        self.h_mod = _text("", "modules", placeholder="e.g. python/3.11 cuda/12.4")
-        self.h_venv, self.h_mail = _text(d["venv"], "Python environment"), _text("", "e-mail")
         self.h_clean = W.Checkbox(value=True, description="free the space on the cluster afterwards", indent=False)
         self.h_token = W.Password(description="token for the cluster", style=S, layout=_lay(),
                                   placeholder="automatic")
@@ -1230,28 +1235,49 @@ class App:
         self.s_stage, self.h_cmd = W.HTML(), W.Textarea(layout=W.Layout(width="98%", height="70px", display="none"))
         stage = self._button("1. store the job in NOMAD", self._stage, self.s_stage, task=self.task_hpc, icon="cloud-upload", style="primary", width="260px")
         self.h_lib = W.VBox(self._ssh_library())
-        self.h_host = _text(os.environ.get("FITLARBED_SSH_HOST", ""), "login node of the cluster",
-                            placeholder="hpc.example.org")
-        self.h_user = _text("", "user name")
-        self.h_pass = W.Password(description="password", style=S, layout=_lay())
-        self.h_code = W.Password(description="one-time code", style=S, layout=_lay(), placeholder="only if asked for")
-        self.s_ssh = W.HTML()
-        self.h_trust = W.Checkbox(value=False, description="the fingerprint is correct", indent=False,
-                                  layout=W.Layout(display="none"))
-        self.h_out = W.Textarea(layout=W.Layout(width="98%", height="170px"), disabled=True)
-        row = W.HBox([self._button("2. log in and submit", self._submit, self.s_ssh, task=self.task_hpc, icon="paper-plane", style="primary"),
-                      self._button("queue and log", self._status, self.s_ssh, task=self.task_hpc, icon="refresh", width="150px"),
-                      self._button("cancel the job", self._cancel, self.s_ssh, task=self.task_hpc, icon="ban", width="150px"),
-                      self._button("delete data of the job", self._clean, self.s_ssh, task=self.task_hpc, icon="trash", width="200px"),
-                      self._button("log out", self._logout, self.s_ssh, "sign-out", thread=False, width="110px")])
+        # where the results go (emingest.target) and where the job runs (emingest.hpc): the blocks shared by the
+        # dashboards; their settings (never tokens or passwords) are remembered in the browser
+        from emingest.hpc import HpcPanel
+        from emingest.target import ResultTarget
+        from .submit import Cluster
+        self.target = ResultTarget(self.source, store=self.store, app="fitlarbed", what="fit of the LARBED data",
+                                   work_dir=self.work_dir, default_folder="hpc_jobs",
+                                   folder_hint="folder of the cluster jobs in the project (default hpc_jobs)",
+                                   base_hint="base name of the job (default larbed_<date>)",
+                                   codes={"exp": "LARBED", "meas": "Fit", "version": ""})
+        self.target.on_target.append(self._target_changed)
+        self._target_changed(self.target)
+        t = self.target
+        for w in [t.w_naming, t.w_base, *t.w_nc.values()]:
+            w.observe(lambda _c: setattr(self.h_name, "value", self._job_name_from_target()), names="value")
+        self.hpc = HpcPanel(
+            app="fitlarbed", store=self.store, cluster_cls=Cluster, server_mode=self.server_mode, secure=self.secure,
+            allowed_hosts=self.allowed_hosts, trusted=self.trusted, work_dir=self.work_dir,
+            runner=lambda go: self.task_hpc.run(go, lambda e: self._say(self.s_ssh, e, False)), log=self.log,
+            ssh_host_env="FITLARBED_SSH_HOST",
+            slurm_defaults={"partition": d["partition"], "gres": d["gres"], "account": "", "modules": "",
+                            "venv": d["venv"], "email": ""},
+            job_name=lambda: self.h_name.value.strip(),
+            actions={"submit": self._submit, "status": self._status, "cancel": self._cancel, "clean": self._clean,
+                     "logout": self._logout},
+            galaxy_inputs=self._galaxy_inputs, on_galaxy_results=self._galaxy_results, lib=self.h_lib,
+            labels={"submit": "2. log in and submit"})
+        h = self.hpc
+        self.h_part, self.h_gres, self.h_acc = h.w_slurm["partition"], h.w_slurm["gres"], h.w_slurm["account"]
+        self.h_mod, self.h_venv, self.h_mail = h.w_slurm["modules"], h.w_slurm["venv"], h.w_slurm["email"]
+        self.h_host, self.h_user, self.h_pass, self.h_code = h.w_host, h.w_user, h.w_pass, h.w_code
+        self.h_trust, self.s_ssh, self.h_out, self.h_cmd = h.w_trust, h.w_msg, h.w_out, h.w_cmd
+        sec = lambda t: W.HTML(f"<b style='font-size:14px'>{t}</b>")  # noqa: E731
         return W.VBox([
-            W.HTML("The job (settings and code) is stored in the NOMAD project of tab 1. The cluster pulls it and the raw "
-                   "data through the NOMAD API, extracts the intensities, runs one fit per GPU and writes the results "
-                   "back to <code>hpc_jobs/&lt;job&gt;/results</code>."),
+            W.HTML("The job (settings and code) is stored in the NOMAD project of the results (below). The cluster "
+                   "pulls it and the raw data through the NOMAD API, extracts the intensities, runs one fit per GPU "
+                   "and writes the results back to <code>&lt;folder&gt;/&lt;job&gt;/results</code>."),
+            sec("Where the results go"), self.target.box,
+            sec("Where the job runs"), self.hpc.settings_box,
+            sec("The job"),
             W.HBox([W.VBox([self.h_name, self.h_src, self.h_epochs, self.h_seeds, self.h_search, self.h_patt,
                             self.h_struct]),
-                    W.VBox([self.h_part, self.h_gres, self.h_acc, self.h_time, self.h_par]),
-                    W.VBox([self.h_mod, self.h_venv, self.h_mail, self.h_token, self.h_clean])]), self.s_owner,
+                    W.VBox([self.h_time, self.h_par, self.h_token, self.h_clean])]), self.s_owner,
             W.HTML("<small><b>token for the cluster</b>: leave empty to have one made. If your NOMAD does not allow that: "
                    "NOMAD profile menu &gt; Settings &gt; Tokens, new token with the scopes uploads:read and "
                    "uploads:write, and paste it here. It becomes part of the start script only.</small>"),
@@ -1263,13 +1289,52 @@ class App:
                    "and logs stay, and so do raw data that another job still needs. <i>delete data of the job</i> below does the "
                    "same for a job that is already finished.</small>"),
             stage, self.s_stage,
-            W.HTML("<hr><b>Submit directly</b><br>The password is used for this login only; it is not stored. The server "
-                   "that runs this dashboard must be able to reach the login node."),
-            self.h_lib,
-            W.HBox([W.VBox([self.h_host, self.h_user]), W.VBox([self.h_pass, self.h_code])]), self.h_trust, row,
-            self.s_ssh, self.h_out,
-            W.HTML("<b>Or submit from your computer</b> (ssh key, VPN): run this command in a terminal. It contains an "
-                   "access token, so do not pass it on."), self.h_cmd])
+            sec("Start it"), self.hpc.run_box])
+
+    def _job_name_from_target(self):
+        t = self.target
+        if not t.w_naming.value and not t.base:
+            return "larbed_" + time.strftime("%Y%m%d")
+        return t.file_name("") if t.w_naming.value else t.base
+
+    def _readme_job(self, c):
+        """README.md of the job folder in NOMAD (if chosen in the results block and the folder has none)."""
+        t = self.target
+        folder = f"{self._jobs_folder()}/{c['name']}"
+        if not t.w_readme.value or t.readme_exists(folder):
+            return
+        par = [("epochs", self.h_epochs.value), ("random-phase starts", self.h_seeds.value),
+               ("search", self.h_search.value), ("input", self.h_src.value), ("crystal", self.w_crystal.value)]
+        inputs = [(f"NOMAD {self.source.url} upload {u}: {p}", "LARBED scan") for u, p in self.sources if u] or \
+                 [("intensities extracted in the dashboard (intensities.npz)", "")]
+        text = t.readme(f"fitLARBED job {c['name']}: structure factors from rocking-beam electron diffraction",
+                        "the cluster writes the fits and the report to results/", inputs=inputs, parameters=par,
+                        software=f"fitLARBED {__version__}", files=[("results/", "fits, report, structure factors")],
+                        exp="LARBED", meas="Fit")
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "README.md")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            self.client().upload([p], self._target(), folder)
+
+    def _galaxy_inputs(self):
+        """Files of the job for Galaxy: the job folder (zip, after 'store the job') and the raw data in NOMAD."""
+        out = []
+        if self.cfg is not None:
+            d = os.path.join(self.work_dir, "jobs", self.cfg["name"])
+            if os.path.isdir(d):
+                z = shutil.make_archive(d, "zip", d)
+                out.append({"name": os.path.basename(z), "path": z})
+        if self.source.connected:
+            out += [{"name": p.rsplit("/", 1)[-1], "nomad": (self.source.client, u, p)} for u, p in self.sources if u]
+        return out
+
+    def _galaxy_results(self, paths):
+        """Outputs of the Galaxy job: into the job folder of the results."""
+        name = self.h_name.value.strip() or "galaxy"
+        r = self.client().upload(paths, self._target(), f"{self._jobs_folder()}/{name}/results")
+        self._say(self.hpc.w_gmsg, f"{len(paths)} result file(s) of Galaxy stored in {r['folder']} of project "
+                                   f"{r['upload_id']}")
 
     def _owner_defaults(self):
         """Account, user name and e-mail of tab 4 from the owner of the NOMAD project, where nothing was entered."""
@@ -1319,6 +1384,10 @@ class App:
 
     def job_config(self):
         raw = self.h_src.value == "raw"
+        if raw and self.target.other and (self.target.url or "").rstrip("/") != (self.source.url or "").rstrip("/"):
+            raise ValueError("the results go to another NOMAD than the data: the cluster cannot pull the raw data from "
+                             "there with the token of the results. Choose input 'intensities extracted here', or the "
+                             "same NOMAD for the results (tab 4)")
         mo, fo = self.options()
         fo.epochs = self.h_epochs.value
         runs = [dict(start="kinematic", seed=k) for k in range(max(0, self.h_seeds.value))]
@@ -1352,7 +1421,8 @@ class App:
                               extraction=s if raw else None, intensities=None if raw else "intensities.npz", slurm=sl,
                               extraction3d=self.settings3d() if three else None,
                               frame=self.inten.meta.get("frame") if self.inten is not None and not raw else None,
-                              nomad=dict(api=self.client().url, upload_id=self._target(), folder="hpc_jobs/" + name))
+                              nomad=dict(api=self.client().url, upload_id=self._target(),
+                                         folder=f"{self._jobs_folder()}/{name}"))
 
     def _stage(self):
         c = self.job_config()
@@ -1367,41 +1437,16 @@ class App:
         self.cfg = c
         self.h_cmd.value, self.h_cmd.layout.display = self.staged["command"], ""
         self.r_job.value = c["name"]
-        self._say(self.s_stage, f"stored in hpc_jobs/{c['name']} ({self.staged['files']} files). The cluster uses "
+        self._readme_job(c)
+        self._say(self.s_stage, f"stored in {self._jobs_folder()}/{c['name']} ({self.staged['files']} files). The cluster uses "
                                 f"{self.staged['token_kind']}, valid " + (
                                     "until the date set in NOMAD" if self.staged["token_days"] is None else
                                     f"for {self.staged['token_days']:.0f} days"))
 
     def _login(self):
-        from .submit import Cluster, SubmitError, UnknownHost
-        if self.cluster is not None and self.cluster.connected:
-            return self.cluster
-        if not self.secure:
-            raise SubmitError("this page was not loaded through https: a password entered here could be read on the way. "
-                              "Use the start command below.")
-        c = Cluster(self.h_host.value, self.h_user.value.strip(), self.trusted)
-        if self.allowed_hosts and c.host not in self.allowed_hosts:
-            raise SubmitError("this dashboard may only connect to: " + ", ".join(self.allowed_hosts))
-        pending = getattr(self, "_pending", None)
-        if self.h_trust.value and pending and pending[0] == c.label:
-            self.trusted[c.label] = pending[1]
-        if not self.h_pass.value:
-            raise SubmitError("enter your password for the cluster")
-        self.task_hpc.progress(0.05, f"connecting to {c.label}")
-        try:
-            c.connect(self.h_pass.value, self.h_code.value)
-        except UnknownHost as e:
-            self._pending = (e.host, e.fingerprint)
-            self.h_trust.value, self.h_trust.layout.display = False, ""
-            raise SubmitError(f"{e}. Compare the fingerprint with the one published by your computing centre, tick the box "
-                              "below and press the button again. Your password has not been sent.") from None
-        finally:
-            self.h_code.value = ""
-        self.h_pass.value = ""
-        self.h_trust.layout.display = "none"
-        self.cluster = c
-        self.log(f"logged in to {c.label} as {c.user}")
-        return c
+        """The SSH session of the HPC block (logs in if needed)."""
+        self.cluster = self.hpc.login()
+        return self.cluster
 
     def _submit(self):
         if self.staged is None or self.cfg["name"] != self.h_name.value.strip():
@@ -1431,10 +1476,8 @@ class App:
         self._say(self.s_ssh, last, "nothing was deleted" not in last)
 
     def _logout(self):
-        if self.cluster is not None:
-            self.cluster.close()
-        self.cluster, self.h_pass.value = None, ""
-        self._say(self.s_ssh, "logged out")
+        self.hpc.logout()
+        self.cluster = None
 
     # ================================================================== 5 results
     def _tab_results(self):
@@ -1448,7 +1491,7 @@ class App:
                                             width="160px")]), self.s_res, self.i_res, self.r_table])
 
     def _jobs(self):
-        j = [n for n, f, _ in self.client().listdir(self._target(), "hpc_jobs") if not f]
+        j = [n for n, f, _ in self.client().listdir(self._target(), self._jobs_folder()) if not f]
         self.r_job.options = j
         if j and not self.r_job.value:
             self.r_job.value = j[-1]
@@ -1458,7 +1501,7 @@ class App:
         cl, up, name = self.client(), self._target(), self.r_job.value.strip()
         if not re.fullmatch(r"[A-Za-z0-9_\-]+", name):
             raise ValueError("choose a job")
-        base = f"hpc_jobs/{name}/results"
+        base = f"{self._jobs_folder()}/{name}/results"
         rows, final = [], False
         try:
             top = {n for n, f, _ in cl.listdir(up, base)}

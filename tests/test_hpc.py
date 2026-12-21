@@ -276,8 +276,10 @@ def test_stored_intensities_come_back_with_the_crystal(tmp_path):
 
 
 def test_missing_ssh_library(tmp_path, monkeypatch):
+    from emingest import hpc_ssh
     from fitlarbed import submit
     monkeypatch.setattr(submit, "has_ssh", lambda: False)
+    monkeypatch.setattr(hpc_ssh, "has_ssh", lambda: False)        # the SSH session of the shared HPC block
     a = App(work_dir=str(tmp_path))
     assert any("paramiko" in getattr(w, "value", "") for w in a.h_lib.children)
     with pytest.raises(SubmitError, match="pip install paramiko"):
