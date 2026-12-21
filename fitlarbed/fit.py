@@ -43,6 +43,8 @@ class FitOptions:
     robust: float = 0.0               # > 0: Geman-McClure limit in units of sigma
     refine_convergence: bool = False  # semi-angle of the illumination (model option convergence > 0 is the start)
     kinematic_weight: float = 0.0     # fraction of the epochs in which weakly dynamical intensities weigh more
+    l1: float = 0.0                   # weight of the L1 norm of the potential in real space (potential.Sparsity): favours
+                                      # sharp peaks on a flat background; choose it with the L-curve (potential.l_curve)
 
 
 def kinematic_start(model, I, use, rng, centro):
@@ -275,6 +277,8 @@ class Fit:
                 total += float(L.detach()) * len(b) / P
             if o.prior > 0:
                 (o.prior * (self.model.x ** 2).sum(1).mean()).backward()
+            if o.l1 > 0:
+                (o.l1 * self.sparsity(self.model.potentials()[0])).backward()
             if o.frame_tilt > 0:
                 (((self.model.dtilt / o.frame_tilt) ** 2).sum() / self.n_obs).backward()
             if self.model.opt.field:
@@ -287,6 +291,14 @@ class Fit:
         self.history.append([total, sums[2] / max(sums[3], 1e-20), self.mean_thickness(),
                              *self.model.offset.detach().cpu().tolist(), float(self.model.kappa.detach())])
         return total
+
+    @property
+    def sparsity(self):
+        """L1 measure of the potential (potential.Sparsity), made when first needed."""
+        if getattr(self, "_sparsity", None) is None:
+            from .potential import Sparsity
+            self._sparsity = Sparsity(self.model.uhkl, self.model.env, self.model.dev)
+        return self._sparsity
 
     def _roughness(self):
         m, r = self.model, 0.0

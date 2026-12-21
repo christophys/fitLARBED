@@ -572,7 +572,10 @@ class LayerFit(Fit):
         for f, unit in ((m.field_tilt, 5.0), (m.field_thick, .3), (m.field_bend, 5.0)):
             if f.requires_grad:
                 r = r + ((m.f_D @ f / unit) ** 2).sum() / len(m.f_B.T) + 1e-3 * ((f / unit) ** 2).mean()
-        return .01 * self.o.field_smooth * r + 2 * self.o.prior * ((m.x ** 2).sum(1).mean() + 25 * (m.xa ** 2).sum(1).mean())
+        r = .01 * self.o.field_smooth * r + 2 * self.o.prior * ((m.x ** 2).sum(1).mean() + 25 * (m.xa ** 2).sum(1).mean())
+        if getattr(self.o, "l1", 0) > 0:
+            r = r + self.o.l1 * self.sparsity(m.potentials()[0])
+        return r
 
     def step_epoch(self, rng):
         o, n = self.o, max(1, self.o.epochs)

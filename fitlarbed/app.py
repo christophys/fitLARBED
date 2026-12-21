@@ -297,6 +297,95 @@ def stack_figure(r, most=14):
 
 MANUAL_URL = "https://github.com/christophys/fitLARBED/blob/main/docs/fitLARBED_User_Manual.pdf"
 
+
+class PotentialView:
+    """The fitted potential in 3D (when the reflections reach beyond the zero-order Laue zone): iso-surface and
+    projection, both seen along a direction turned from the zone axis by tilt x and tilt y."""
+
+    def __init__(self, show, image):
+        self._showfig, self.img = show, image
+        sl = lambda d, lo, hi, step, v=0.0: W.FloatSlider(value=v, min=lo, max=hi, step=step, description=d,  # noqa: E731
+                                                          continuous_update=False, readout_format=".1f", style=S,
+                                                          layout=_lay("380px"))
+        self.tx, self.ty = sl("tilt x (°)", -60, 60, .1), sl("tilt y (°)", -60, 60, .1)
+        self.level = W.FloatSlider(value=.5, min=.05, max=.95, step=.05, description="iso-surface level",
+                                   continuous_update=False, readout_format=".2f", style=S, layout=_lay("380px"))
+        self.cells = W.Dropdown(options=[("1", 1), ("2 × 2 × 2", 2)], value=1, description="unit cells", style=S,
+                                layout=_lay("220px"))
+        self.slab = _num(30.0, "slab of the projection (Å)")
+        self.which = W.Dropdown(options=[("the fit", "fit"), ("structure model, same reflections", "model")], value="fit",
+                                description="show", style=S, layout=_lay("380px"))
+        self.msg = W.HTML()
+        zero = W.Button(description="zone axis", icon="crosshairs", layout=W.Layout(width="120px"))
+        zero.on_click(lambda _b: self._zero())
+        for w in (self.tx, self.ty, self.level, self.cells, self.slab):
+            w.observe(lambda _c: self.draw(), "value")
+        self.which.observe(lambda _c: self._volume() or self.draw(), "value")
+        self.box = W.VBox([
+            W.HTML("<b>Potential in 3D</b> <small>(the reflections reach beyond the zero-order Laue zone)</small>"),
+            W.HBox([W.VBox([W.HBox([self.tx, *self._arrows(self.tx)]), W.HBox([self.ty, *self._arrows(self.ty)])]),
+                    W.VBox([self.level, W.HBox([self.cells, zero])]), W.VBox([self.slab, self.which])]),
+            W.HTML("<small>Left: iso-surface of the potential from the structure factors, seen along the turned "
+                   "direction. Right: the potential projected along the same direction (Fourier slice theorem): every "
+                   "U<sub>g</sub> counts with sinc(g·n × slab), so only reflections nearly perpendicular to the direction "
+                   "contribute. A thick slab shows the projection of a thick crystal: sharp only near zone axes; use the "
+                   "small arrows (0.1°) to find them. Reflections that were not determined are missing in both views; "
+                   "<i>structure model, same reflections</i> shows which features come from that alone.</small>"),
+            self.msg, self.img])
+        self.box.layout.display = "none"
+        self.data, self.V, self._busy = None, None, False
+
+    @staticmethod
+    def _arrows(slider):
+        out = []
+        for d, icon in ((-.1, "caret-left"), (.1, "caret-right")):
+            b = W.Button(icon=icon, tooltip=f"{d:+.1f}°", layout=W.Layout(width="34px"))
+            b.on_click(lambda _b, d=d: setattr(slider, "value", float(np.clip(round(slider.value + d, 1), slider.min,
+                                                                                  slider.max))))
+            out.append(b)
+        return out
+
+    def _zero(self):
+        self._busy = True
+        self.tx.value = self.ty.value = 0.0
+        self._busy = False
+        self.draw()
+
+    def set(self, u, hkl, frame, energy_eV, u_model=None):
+        """Shows the viewer if hkl reach beyond the zero-order Laue zone, else hides it."""
+        from .potential import is_3d
+        if not is_3d(hkl, frame):
+            self.box.layout.display = "none"
+            self.data = None
+            return False
+        hkl = np.asarray(hkl)
+        self.models = dict(fit=np.asarray(u), model=frame.crystal.ug(hkl, energy_eV) if u_model is None else
+                           np.asarray(u_model))
+        self.data = [self.models[self.which.value], hkl, frame, energy_eV]
+        self._volume()
+        self.box.layout.display = ""
+        self.draw()
+        return True
+
+    def _volume(self):
+        from .potential import volume
+        if self.data is not None:
+            self.data[0] = self.models[self.which.value]
+            self.V = volume(self.data[0], self.data[1], self.data[2].crystal, self.data[3])
+
+    def draw(self):
+        if self.data is None or self._busy:
+            return
+        from .potential import figure3d
+        u, hkl, frame, e = self.data
+        try:
+            self._showfig(self.img, figure3d(u, hkl, frame, e, self.tx.value, self.ty.value, max(self.slab.value, 0.0),
+                                             self.level.value, self.cells.value, V=self.V))
+            self.msg.value = ""
+        except Exception as ex:  # noqa: BLE001
+            self.msg.value = f"<span style='color:#b00020'>{html.escape(str(ex))}</span>"
+
+
 class App:
     def __init__(self, data_dir=None, work_dir=None, server_mode=False, secure=True, allowed_hosts=None,
                  trusted_hosts=None, cookies=None):
@@ -903,6 +992,9 @@ class App:
         self.m_layers = _int(0, "layers at most (0: auto)")
         self.m_sym = W.Checkbox(value=True, description="equal U for equivalent reflections", indent=False)
         self.m_epochs, self.m_lr = _int(100, "epochs"), _num(0.02, "step (relative to |U|)")
+        self.m_l1 = _num(0.0, "L1 weight (sharp peaks)")
+        self.m_lc = _text("0 0.1 0.3 1 3 10 30", "L-curve: weights")
+        self.m_lce = _int(50, "L-curve: epochs per weight")
         self.m_scale = dd([("one per pattern", "pattern"), ("one for all", "global")], "pattern", "intensity scale")
         self.m_rel, self.m_floor = _num(0.1, "relative error"), _num(0.002, "error floor (rel.)")
         self.m_s1, self.m_s2 = _num(0.004, "strong: |s| ≤ (1/Å)"), _num(0.015, "weak: |s| ≤ (1/Å)")
@@ -943,6 +1035,8 @@ class App:
                     self._button("scan thickness", self._scan, self.s_fit, "line-chart"),
                     self._button("fit here", self._run_fit, self.s_fit, "play", "primary"),
                     self._button("continue", lambda: self._run_fit(True), self.s_fit, "forward")])
+        b_lc = W.HBox([self.m_lc, self.m_lce, self._button("L-curve", self._lcurve, self.s_fit, "line-chart")])
+        self.pv3 = PotentialView(self._show, self._image())
         self.box_layers = W.VBox([
             W.HTML("<small>The film is propagated layer by layer with all beams up to |g|. The maps of the uneven specimen and "
                    "the stacking are determined first, with the known structure; every start then uses this film. This "
@@ -966,7 +1060,8 @@ class App:
                     *([self.e_map] if self.e_map is not None else [])], layout=W.Layout(flex_flow="row wrap")),
             self.box_layers, self.s_ew, self.i_ew,
             W.HTML("<b>Model and fit</b>"),
-            W.HBox([W.VBox([self.m_start, self.m_nstart, self.m_search, self.m_epochs, self.m_lr, self.m_kin, self.m_gdata]),
+            W.HBox([W.VBox([self.m_start, self.m_nstart, self.m_search, self.m_epochs, self.m_lr, self.m_kin, self.m_gdata,
+                            self.m_l1]),
                     W.VBox([self.m_t, self.m_nodes, self.m_twin, self.m_method, self.m_abs, self.m_conv, self.m_convfit]),
                     W.VBox([self.m_scale, self.m_rel, self.m_floor, self.m_ft, self.m_fstep, self.m_bend, self.m_bg,
                             self.m_centro, self.s_centro])]),
@@ -983,7 +1078,13 @@ class App:
                    "scattering count more (1/C₂, after G. Kornilov); helps fits that start from random phases. While "
                    "the weights change, the misfit may rise; compare only its final values. "
                    "<b>convergence</b>: semi-angle of the illumination; 0 = parallel, otherwise four times slower.</small>"),
-            b, self.s_fit, self.i_fit, self.i_stack, self.i_local, self.i_cmp, manual])
+            W.HTML("<small><b>L1 weight</b>: adds the L1 norm of the potential in real space (its mean absolute "
+                   "deviation from the median, relative to the rms potential expected from |U|) to the misfit. It favours "
+                   "sharp peaks on a flat background and shrinks what the data do not demand. <b>L-curve</b>: continues the "
+                   "present fit (or a new one) for every weight from the same state, plots misfit against L1, and takes the "
+                   "weight at the corner (largest curvature); the fit then holds that solution, and the weight is entered "
+                   "above, for 'continue' and for the cluster.</small>"),
+            b, b_lc, self.s_fit, self.i_fit, self.i_stack, self.i_local, self.i_cmp, self.pv3.box, manual])
 
     def _which_fields(self, _=None):
         """Show only the settings that matter for this model and selection."""
@@ -1125,7 +1226,7 @@ class App:
                         rel_error=self.m_rel.value, floor=self.m_floor.value, g_data=self.m_gdata.value,
                         start=self.m_start.value, frame_tilt=self.m_ft.value, refine_tilt_map="tilt" not in field,
                         refine_offset="tilt" not in field, refine_convergence=self.m_convfit.value and self.m_conv.value > 0,
-                        kinematic_weight=self.m_kin.value, background=self.m_bg.value)
+                        kinematic_weight=self.m_kin.value, background=self.m_bg.value, l1=max(self.m_l1.value, 0.0))
         return mo, fo
 
     def _fit_object(self):
@@ -1196,7 +1297,32 @@ class App:
             f = self.fit
             if cont:
                 f.o.epochs = f.epoch + self.m_epochs.value
+            f.o.l1 = max(self.m_l1.value, 0.0)
             f.run(progress=lambda q, t: self.task.progress(q, t), stop=self.task.stop, every=2)
+        self._fit_shown(f, many, n)
+
+    def _lcurve(self):
+        """L-curve of the L1 weight from the present fit (or a new one, fitted first without L1)."""
+        from .potential import l_curve, l_curve_figure
+        lam = _floats(self.m_lc.value)
+        if len(lam) < 3 or min(lam) < 0:
+            raise ValueError("the L-curve needs at least three weights >= 0, e.g. 0 0.1 0.3 1 3 10 30")
+        f, fresh = self.fit, self.fit is None
+        if fresh:
+            f = self.fit = self._fit_object()
+            f.o.l1 = 0.0
+            f.run(progress=lambda q, t: self.task.progress(.3 * q, "fit without L1: " + t), stop=self.task.stop, every=2)
+        lc = l_curve(f, lam, self.m_lce.value, lambda q, t: self.task.progress(.3 + .7 * q if fresh else q, t),
+                     self.task.stop)
+        self.m_l1.value = float(lc["lam"][lc["best"]])
+        for w, c, p, r in zip(lc["lam"], lc["misfit"], lc["penalty"], lc["R"]):
+            self.log(f"L-curve: weight {w:g}: misfit {c:.4f}, L1 {p:.4f}, R {100 * r:.2f} %")
+        self._fit_shown(f, [], 1)
+        self._show(self.i_stack, l_curve_figure(lc))
+        self._say(self.s_fit, f"L-curve: corner at L1 weight {self.m_l1.value:g} (entered above); the fit holds this "
+                              f"solution: misfit {lc['misfit'][lc['best']]:.3f}, R {100 * lc['R'][lc['best']]:.1f} %")
+
+    def _fit_shown(self, f, many, n):
         for t in getattr(f, "notes", []):
             self.log("film: " + t)
         p = os.path.join(self.work_dir, "fit.npz")
@@ -1218,6 +1344,10 @@ class App:
                 self._show(self.i_local, g)
         M = np.nan_to_num(f.on_data())
         self._maps(M, self.i_cmp)
+        try:
+            self.pv3.set(r["z"]["u_aligned"], r["z"]["hkl"], f.frame, f.model.opt.energy_eV, r["z"]["u_model"])
+        except Exception as e:  # noqa: BLE001
+            self.log(f"3D view of the potential: {e}")
 
     # ================================================================== 4 cluster
     def _tab_hpc(self):
@@ -1486,12 +1616,13 @@ class App:
     def _tab_results(self):
         self.r_job = W.Combobox(description="job", style=S, layout=_lay("420px"), ensure_option=False)
         self.s_res, self.i_res, self.r_table = W.HTML(), self._image(), W.HTML()
+        self.pv5 = PotentialView(self._show, self._image())
         self.r_save = W.HTML()
         return W.VBox([W.HTML("Results of cluster jobs in the NOMAD project of tab 1. The fit with the lowest misfit is "
                               "shown; no reference structure is needed for this choice."),
                        W.HBox([self.r_job, self._button("find jobs", self._jobs, self.s_res, task=self.task_res, icon="list", width="130px"),
                                self._button("show / refresh", self._results, self.s_res, task=self.task_res, icon="refresh", style="primary",
-                                            width="160px")]), self.s_res, self.i_res, self.r_table])
+                                            width="160px")]), self.s_res, self.i_res, self.r_table, self.pv5.box])
 
     def _jobs(self):
         j = [n for n, f, _ in self.client().listdir(self._target(), self._jobs_folder()) if not f]
@@ -1499,6 +1630,21 @@ class App:
         if j and not self.r_job.value:
             self.r_job.value = j[-1]
         self._say(self.s_res, f"{len(j)} job(s)")
+
+    def _potential_of_job(self, cl, up, base, s):
+        """3D view of the best fit of a job (structure_factors.csv; frame and crystal from summary.json, or from tab 1
+        for reports of older versions)."""
+        import csv
+        with open(cl.download(up, base + "/structure_factors.csv", self.work_dir), newline="") as h:
+            rows = list(csv.DictReader(h))
+        hkl = np.array([[int(r["h"]), int(r["k"]), int(r["l"])] for r in rows])
+        u = np.array([float(r["Re_U"]) + 1j * float(r["Im_U"]) for r in rows])
+        um = np.array([float(r["Re_U_structure"]) + 1j * float(r["Im_U_structure"]) for r in rows])
+        if s.get("frame") and s.get("crystal"):
+            fr = cr.Frame.from_dict(cr.Crystal.from_dict(s["crystal"]), s["frame"])
+        else:
+            fr = self.frame()
+        self.pv5.set(u, hkl, fr, float(s.get("energy_eV", 2e5)), um)
 
     def _results(self):
         cl, up, name = self.client(), self._target(), self.r_job.value.strip()
@@ -1518,6 +1664,10 @@ class App:
             with open(cl.download(up, base + "/report.png", self.work_dir), "rb") as h:
                 self.i_res.value = h.read()
             self.i_res.layout.display = ""
+            try:
+                self._potential_of_job(cl, up, base, s)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"3D view of the potential: {e}")
         elif "runs" in top:
             for n, f, _ in cl.listdir(up, base + "/runs"):
                 if not f:

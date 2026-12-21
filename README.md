@@ -101,6 +101,21 @@ On a cluster the fits exchange their best points through the job folder. A start
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
 is computed, not the matrix exponential; CPUs use a small C kernel, GPUs torch.
 
+**L1 regularisation** (`potential.py`, option `l1`). Adds λ · mean |V(r) − median V| / σ to the misfit: the L1 norm of the
+potential at 2048 quasi-random points of the unit cell (σ: rms potential expected from the envelope of |U|; the median stands for
+the unknown mean inner potential). It favours sharp peaks on a flat background; for MgO with the same |U|, atoms give 0.6 of the
+value of random signs. As every L1 term it also shrinks what the data do not demand. **L-curve** (tab 3, `potential.l_curve`):
+every weight is fitted for the same number of epochs from the same state; misfit against L1 on log axes; the weight at the
+corner (largest Menger curvature, both axes scaled to equal range) is taken, and the fit keeps that solution. Cluster jobs use the
+weight entered in tab 3. Synthetic MgO with 5 % noise: corner at λ = 3, correlation with the true structure 0.9986 → 0.9993.
+
+**Potential in 3D** (`potential.py`; tabs 3 and 5). If the reflections reach beyond the zero-order Laue zone: the potential on a
+grid of the unit cell (FFT), an iso-surface (marching cubes), and projections along any direction turned by tilt x and tilt y
+from the zone axis, by the Fourier slice theorem for a slab of thickness t: V̄(ρ) = Σ U_g sinc(g·n t) exp(2πi g·ρ). Sliders
+in 0.1° steps with arrows; the structure model with the same reflections shows which features come from missing reflections
+alone. The projection in the report uses the same formula along the zone axis with the fitted thickness (before, reflections of
+higher Laue zones were wrongly projected onto the plane).
+
 ## Tests so far
 
 **β-Ga₂O₃, simulated** (`simulate.py`, `examples/ga2o3_fit.py`): abTEM frozen phonons, tilted crystal, 6 nm supercell

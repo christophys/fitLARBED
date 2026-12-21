@@ -353,7 +353,7 @@ def figure(runs, frame):
     """Summary figure: misfit of all runs, U_g against the structure model, projected potential of the best run."""
     from matplotlib.figure import Figure
 
-    from .pipeline import projected_potential
+    from .potential import projection
     blue, orange, grey = "#257de0", "#f47230", "#9c9c9c"
     f = Figure(figsize=(13, 4.2), layout="constrained")
     ax = f.subplots(1, 3)
@@ -367,7 +367,8 @@ def figure(runs, frame):
     ax[1].plot(g, abs(z["u_aligned"][q]), ".", ms=6, color=orange, label="fit")
     ax[1].set(xlabel="|g| (1/Å)", ylabel="|U| (1/Å²)", title="Structure factors" if q.all() else "Structure factors within reach of the scan")
     ax[1].legend(frameon=False)
-    x, y, v = projected_potential(z["u_aligned"], z["hkl"], frame, runs[0]["meta"]["model"]["energy_eV"], cells=1.5)
+    x, y, v = projection(z["u_aligned"], z["hkl"], frame, runs[0]["meta"]["model"]["energy_eV"],  # zone axis; HOLZ: sinc
+                         slab=float(runs[0]["meta"].get("thickness") or 0) or 30.0, cells=1.5)
     im = ax[2].imshow(v.T, origin="lower", extent=(0, x[-1], 0, y[-1]), cmap="gray")
     ax[2].set(xlabel="x (Å)", ylabel="y (Å)", title="Projected potential from the fit")
     f.colorbar(im, ax=ax[2], label="V", shrink=.8)
@@ -388,8 +389,9 @@ def run_report(c, log=print):
     rows = [dict(run=r["name"], chi2=r["chi2"], R=r["R"], epochs=r["epochs"], thickness=r["meta"]["thickness"],
                  cc_model=r["meta"]["cc"], shells=r["meta"]["shells"]) for r in runs]
     with open(os.path.join(d, "summary.json"), "w") as f:
-        json.dump(dict(job=c["name"], best=rows[0]["run"], runs=rows, time=time.strftime("%Y-%m-%d %H:%M:%S")), f,
-                  indent=1)
+        json.dump(dict(job=c["name"], best=rows[0]["run"], runs=rows, time=time.strftime("%Y-%m-%d %H:%M:%S"),
+                       frame=frame.to_dict(), crystal=frame.crystal.to_dict(),
+                       energy_eV=runs[0]["meta"]["model"]["energy_eV"]), f, indent=1)
     write_table(os.path.join(d, "structure_factors.csv"), runs[0]["z"], frame)
     extra = []
     if "stacks" in runs[0]["z"]:

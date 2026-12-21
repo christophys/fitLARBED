@@ -29,7 +29,11 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
                        "<i>thickness</i>. Beam model only."),
     ("fit here", "Starts a new fit on this computer. Saved as <code>fit.npz</code> in the results folder."),
     ("continue", "Goes on with the present fit (of several starts: the best one) for another number of <i>epochs</i>. Settings "
-                 "changed in between are not used, except <i>epochs</i>."),
+                 "changed in between are not used, except <i>epochs</i> and the <i>L1 weight</i>."),
+    ("Potential in 3D", "Appears after a fit whose reflections reach beyond the zero-order Laue zone: iso-surface and projection of "
+                        "the potential, seen along a direction turned from the zone axis by <i>tilt x</i> and <i>tilt y</i> (arrows: "
+                        "0.1°). The projection keeps every U<sub>g</sub> with sinc(g·n × slab). Tab 5 shows the same for the best fit "
+                        "of a job."),
     ("stop", "Next to the progress bar. The result so far is kept and shown. Jobs and results have their own bars and run at "
              "the same time."),
 ]) + _part("Which beams take part", [
@@ -69,6 +73,12 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
     ("kinematic weights until", "Share of the epochs (0 to 1) in which intensities with little multiple scattering count more (after "
                                 "G. Kornilov). Try 0.5 for random phases. The misfit may rise meanwhile. 0 = off."),
     ("compare |g| ≤", "Only reflections up to this length are compared with the data; 0 = all."),
+    ("L1 weight (sharp peaks)", "Weight of the L1 norm of the potential in real space; favours sharp atoms on a flat background "
+                                "and suppresses noise in the potential. 0 = off. Find it with <i>L-curve</i>; it is also "
+                                "used by cluster jobs."),
+    ("L-curve", "<i>weights</i>: at least three values ≥ 0. Every weight is fitted for <i>epochs per weight</i> from the present "
+                "fit (or from a new fit without L1); the plot shows misfit against L1, the corner is marked, its weight is "
+                "entered and its solution kept. Fit first until the misfit levels off, then run the L-curve."),
 ]) + _part("Crystal and beam", [
     ("thickness", "Start value in Å."),
     ("thickness histogram", "Several thicknesses in Å whose shares are fitted, for uneven crystals; empty = one thickness."),
