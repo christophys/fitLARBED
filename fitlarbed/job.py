@@ -167,9 +167,11 @@ def export(job_dir, cfg, intensities=None):
 
 
 def stage(job_dir, cfg, api_url, token, host="hpc", token_days=30, progress=None, log=print, api=None,
-          job_token=""):
+          job_token="", cluster_url=None):
     """Store the job folder in the NOMAD project cfg["nomad"] and make the start script with a token for the
-    cluster (part of the script only, never stored in NOMAD).  Returns dict(script, command, token_days, files)."""
+    cluster (part of the script only, never stored in NOMAD).  api_url: address of NOMAD from here; cluster_url: from
+    the cluster (default cfg["nomad"]["api"]: inside NOMAD, the dashboard reaches the API at an internal address that
+    the cluster cannot reach).  Returns dict(script, command, token_days, files)."""
     from . import nomad_hpc as nh
     nm, s = cfg["nomad"], cfg["slurm"]
     api = api or nh.Api(api_url, token, log=log)
@@ -188,7 +190,7 @@ def stage(job_dir, cfg, api_url, token, host="hpc", token_days=30, progress=None
                 p = os.path.join(root, f)
                 items.append((p, os.path.relpath(p, job_dir).replace(os.sep, "/")))
     nh.push(api, nm["upload_id"], items, nm["folder"], nm.get("chunk_mb", nh.DEFAULT_CHUNK_MB), progress, log)
-    script = nh.bootstrap_script(cfg["name"], api_url, nm["upload_id"], nm["folder"], tok, modules=s["modules"],
+    script = nh.bootstrap_script(cfg["name"], cluster_url or nm.get("api") or api_url, nm["upload_id"], nm["folder"], tok, modules=s["modules"],
                                  venv=s["venv"], chunk_mb=nm.get("chunk_mb", nh.DEFAULT_CHUNK_MB), torch=s["torch"])
     return dict(script=script, command=nh.start_command(script, host, cfg["name"]), token_days=days, token_kind=kind,
                 files=len(items))

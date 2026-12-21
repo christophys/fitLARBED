@@ -6,6 +6,8 @@ Environment variables of the NOMAD app process:
 
 * ``FITLARBED_DASHBOARD_URL``  serve the app elsewhere and only link it from NOMAD
 * ``FITLARBED_NOMAD_API``      API URL the app uses (default: this NOMAD)
+* ``FITLARBED_NOMAD_PUBLIC_API`` API URL of this NOMAD for the cluster, if the address seen by the browser is not
+  the right one (default: that address; the app itself may use an internal one)
 * ``FITLARBED_SSH_HOST``       login node suggested in tab 4
 * ``FITLARBED_SSH_ALLOWED``    comma-separated hosts the dashboard may connect to (recommended; empty: any)
 * ``FITLARBED_SSH_HOSTKEYS``   confirmed host keys, "host:22=SHA256:...", comma-separated

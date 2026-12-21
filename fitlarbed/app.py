@@ -1667,8 +1667,31 @@ class App:
                               extraction=s if raw else None, intensities=None if raw else "intensities.npz", slurm=sl,
                               extraction3d=self.settings3d() if three else None,
                               frame=self.inten.meta.get("frame") if self.inten is not None and not raw else None,
-                              nomad=dict(api=self.client().url, upload_id=self._target(),
+                              nomad=dict(api=self._cluster_api(), upload_id=self._target(),
                                          folder=f"{self._jobs_folder()}/{name}"))
+
+    def _cluster_api(self):
+        """API address of the NOMAD of the results as the cluster must use it.  Inside NOMAD the dashboard reaches the
+        API at an address inside the server (e.g. http://localhost:8000/api/v1), which the cluster cannot reach: then
+        the public address of this NOMAD (as the browser sees it, or FITLARBED_NOMAD_PUBLIC_API)."""
+        from urllib.parse import urlsplit
+        url = self.client().url.rstrip("/")
+        env = os.environ.get("FITLARBED_NOMAD_PUBLIC_API", "").rstrip("/")
+        cl = getattr(getattr(self, "source", None), "client", None)
+        pub = (getattr(cl, "public_url", None) or "").rstrip("/")
+        if pub.startswith("http://") and getattr(self, "secure", False):          # page loaded through https: the
+            pub = "https://" + pub[len("http://"):]                               # proxy did not say so
+        if pub and cl is not None and str(cl.url).rstrip("/") == url:
+            return pub                                                         # "this NOMAD"
+        host = (urlsplit(url).hostname or "").lower()
+        internal = host in ("localhost", "127.0.0.1", "::1") or host.startswith(("127.", "10.", "192.168.")) or \
+            "." not in host
+        if internal:
+            if env or pub:
+                return env or pub
+            self.log(f"warning: the cluster may not reach {url} (an address of this computer or network); if the job "
+                     "cannot connect, set FITLARBED_NOMAD_PUBLIC_API to the public API address of this NOMAD")
+        return url
 
     def _stage(self):
         c = self.job_config()
@@ -1679,7 +1702,7 @@ class App:
             raise ValueError("a NOMAD login or app token is needed to store the job (tab 1)")
         self.staged = jb.stage(d, c, cl.url, cl.token, host=self.h_host.value.strip() or "hpc",
                                progress=lambda a, b: self.task_hpc.progress(a / b, "storing the job in NOMAD"), log=self.log,
-                               job_token=self.h_token.value)
+                               job_token=self.h_token.value, cluster_url=c["nomad"]["api"])
         self.cfg = c
         self.h_cmd.value, self.h_cmd.layout.display = self.staged["command"], ""
         self.r_job.value = c["name"]

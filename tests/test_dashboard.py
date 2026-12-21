@@ -1,6 +1,8 @@
 """Dashboard: defaults, display of the patterns, several things at the same time, owner of the NOMAD project."""
 import threading
 
+import pytest  # noqa: F401
+
 import numpy as np
 from nomad_mock import TOKEN, MockNomad
 from synthetic import model, scan, true_map, write
@@ -131,3 +133,21 @@ def test_unknown_owner_is_no_problem(tmp_path):
     a.tabs.selected_index = 3
     a._owner_thread.join(10)
     assert a.s_owner.value == a.logbox.value == a.h_acc.value == a.h_mail.value == ""
+
+
+def test_cluster_gets_the_public_address(tmp_path, monkeypatch):
+    """Inside NOMAD the app reaches the API at an internal address; the job for the cluster must use the public one."""
+    from types import SimpleNamespace
+    a = App(work_dir=str(tmp_path))
+    inside = "http://localhost:8000/backend/api/v1"
+    a.w_url.value = inside
+    a.source = SimpleNamespace(client=SimpleNamespace(url=inside,
+                                                      public_url="http://nomad.physik.hu-berlin.de/backend/api/v1"))
+    a.secure = True                                                      # page loaded through https
+    assert a._cluster_api() == "https://nomad.physik.hu-berlin.de/backend/api/v1"
+    a.w_url.value = "https://other.example.org/api/v1"                  # results to another NOMAD: its own address
+    assert a._cluster_api() == "https://other.example.org/api/v1"
+    a.w_url.value, a.source = inside, SimpleNamespace(client=None)
+    assert a._cluster_api() == inside                                    # nothing better known: kept, with a warning
+    monkeypatch.setenv("FITLARBED_NOMAD_PUBLIC_API", "https://nomad.example.org/api/v1")
+    assert a._cluster_api() == "https://nomad.example.org/api/v1"
