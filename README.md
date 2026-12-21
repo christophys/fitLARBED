@@ -4,6 +4,8 @@ Structure factors from large-angle rocking-beam electron diffraction (LARBED): f
 background-subtracted Bragg intensities to a dynamical refinement with strong and weak beams — in a dashboard (Jupyter,
 stand-alone or inside NOMAD), on your computer or on a SLURM GPU cluster that pulls its data from NOMAD.
 
+**User manual for beginners:** [PDF](docs/fitLARBED_User_Manual.pdf) (opens in the browser) · [PowerPoint](docs/fitLARBED_User_Manual.pptx)
+
 ![Results](docs/results.png)
 
 The method goes back to G. Kornilov's [larbed-ann](https://git.physik.hu-berlin.de/kornilog/larbed-ann). This is a new

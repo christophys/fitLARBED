@@ -295,6 +295,8 @@ def stack_figure(r, most=14):
     return f
 
 
+MANUAL_URL = "https://github.com/christophys/fitLARBED/blob/main/docs/fitLARBED_User_Manual.pdf"
+
 class App:
     def __init__(self, data_dir=None, work_dir=None, server_mode=False, secure=True, allowed_hosts=None,
                  trusted_hosts=None, cookies=None):
@@ -318,7 +320,8 @@ class App:
         for i, (n, _) in enumerate(tabs):
             self.tabs.set_title(i, n)
         self.ui = W.VBox([W.HTML(f"<h3 style='margin:4px 0'>fitLARBED {__version__}</h3><small>Structure factors from "
-                                 "rocking-beam electron diffraction</small>"), self.tabs, self.task.box, self.task_hpc.box, self.task_res.box, self.logbox])
+                                 "rocking-beam electron diffraction · <a href='" + MANUAL_URL + "' target='_blank' "
+                                 "rel='noopener'>User manual (PDF)</a></small>"), self.tabs, self.task.box, self.task_hpc.box, self.task_res.box, self.logbox])
         self.tabs.observe(lambda c: c["new"] == 3 and self._owner_defaults(), "selected_index")
 
     # ------------------------------------------------------------------ helpers

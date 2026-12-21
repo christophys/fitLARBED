@@ -24,7 +24,8 @@ class FitLARBEDDashboardEntryPoint(DashboardEntryPoint):
 
 fitlarbed_dashboard = FitLARBEDDashboardEntryPoint(
     name="LARBED structure factors",
-    description="Background-subtracted intensities from rocking-beam electron diffraction (LARBED) and refinement of "
+    description="User manual (PDF): https://github.com/christophys/fitLARBED/blob/main/docs/fitLARBED_User_Manual.pdf — "
+                "Background-subtracted intensities from rocking-beam electron diffraction (LARBED) and refinement of "
                 "structure factors with strong and weak beams, here or on a GPU cluster.",
     id_url_safe="fitlarbed",
     launch_modes=["embedded", "tab"],
