@@ -30,6 +30,11 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
     ("fit here", "Starts a new fit on this computer. Saved as <code>fit.npz</code> in the results folder."),
     ("continue", "Goes on with the present fit (of several starts: the best one) for another number of <i>epochs</i>. Settings "
                  "changed in between are not used, except <i>epochs</i> and the <i>L1 weight</i>."),
+    ("discs", "<i>measured tilts</i>: one dot per pattern. <i>interpolated, smooth</i>: the same values on a finer grid "
+              "(Clough-Tocher), with the tilts refined by the fit if there is one."),
+    ("draw the whole pattern", "Every disc at the place of its reflection g, smooth, with the scale of the disc (mrad of beam "
+                               "tilt) and the distance λ|g| of two spots; linear or logarithmic, min and max adjustable; measured "
+                               "or simulated by the fit. Download as PNG (300 dpi) or PDF; also saved in the results folder."),
     ("Potential in 3D", "Appears after a fit whose reflections reach beyond the zero-order Laue zone: iso-surface and projection of "
                         "the potential, seen along a direction turned from the zone axis by <i>tilt x</i> and <i>tilt y</i> (arrows: "
                         "0.1°). The projection keeps every U<sub>g</sub> with sinc(g·n × slab). Tab 5 shows the same for the best fit "

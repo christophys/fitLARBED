@@ -298,6 +298,60 @@ def stack_figure(r, most=14):
 MANUAL_URL = "https://github.com/christophys/fitLARBED/blob/main/docs/fitLARBED_User_Manual.pdf"
 
 
+
+class PatternPanel:
+    """The whole LARBED pattern (every disc at its g) as a figure to look at and to download in high resolution."""
+
+    def __init__(self, show, source, choices, work_dir):
+        self._showfig, self.source, self.work_dir = show, source, work_dir
+        self.which = W.Dropdown(options=choices, value=choices[0][1], description="intensities", style=S, layout=_lay())
+        self.scale = W.Dropdown(options=[("linear", "linear"), ("logarithmic", "log")], value="log",
+                                description="scale", style=S, layout=_lay())
+        self.vmin = _text("", "min", placeholder="automatic")
+        self.vmax = _text("", "max", placeholder="automatic")
+        self.gmax = _num(1.0, "discs up to |g| (1/Å)")
+        self.n = W.BoundedIntText(value=160, min=40, max=600, description="grid points per disc", style=S,
+                                  layout=_lay())
+        self.img, self.links, self.msg = W.Image(format="png", layout=W.Layout(width="70%", display="none")), W.HTML(), \
+            W.HTML()
+        go = W.Button(description="draw the whole pattern", icon="th", button_style="primary",
+                      layout=W.Layout(width="230px"))
+        go.on_click(lambda _b: self.draw())
+        self.box = W.VBox([
+            W.HTML("<b>Whole pattern</b> <small>every disc at the place of its reflection g, on a grid finer than the tilts "
+                   "(smooth); the tilts are those of the crystal frame (refined by the fit, if there is one), so Bragg lines "
+                   "run normal to g. The discs are magnified: the figure states the disc diameter in mrad of beam tilt and "
+                   "the distance λ|g| of two spots. min, max: intensity range, empty = automatic. Simulated: one intensity scale "
+                   "for all patterns; a reflection is computed only at the tilts where the beam selection takes it in, "
+                   "elsewhere it is 0.</small>"),
+            W.HBox([W.VBox([self.which, self.scale, self.gmax]), W.VBox([self.vmin, self.vmax, self.n]), go]),
+            self.msg, self.links, self.img])
+
+    def draw(self):
+        import base64
+        from .discs import Interpolator, figure_bytes, pattern_figure
+        try:
+            self.msg.value = "<small>drawing …</small>"
+            I, tilts, hkl, frame, e, label = self.source(self.which.value)
+            num = lambda w: float(w.value) if w.value.strip() else None  # noqa: E731
+            f = pattern_figure(I, tilts, hkl, frame, e, self.gmax.value, self.scale.value, num(self.vmin), num(self.vmax),
+                               self.n.value, title=label, interp=Interpolator(tilts))
+            self._showfig(self.img, f)
+            name = f"larbed_pattern_{self.which.value}_{self.scale.value}"
+            links = []
+            for fmt, mime, dpi in (("png", "image/png", 300), ("pdf", "application/pdf", 300)):
+                b = figure_bytes(f, fmt, dpi)
+                with open(os.path.join(self.work_dir, f"{name}.{fmt}"), "wb") as h:
+                    h.write(b)
+                links.append(f"<a download='{name}.{fmt}' href='data:{mime};base64,{base64.b64encode(b).decode()}' "
+                             f"target='_blank'>{fmt.upper()} ({len(b) / 1e6:.1f} MB)</a>")
+            self.links.value = ("<b>download:</b> " + " &nbsp; ".join(links) +
+                                f" <small>(PNG with 300 dpi; also saved in {html.escape(self.work_dir)})</small>")
+            self.msg.value = ""
+        except Exception as ex:  # noqa: BLE001
+            self.msg.value = f"<span style='color:#b00020'>{html.escape(str(ex))}</span>"
+
+
 class PotentialView:
     """The fitted potential in 3D (when the reflections reach beyond the zero-order Laue zone): iso-surface and
     projection, both seen along a direction turned from the zone axis by tilt x and tilt y."""
@@ -681,6 +735,10 @@ class App:
         self.w_step = _int(10, "preview: every n-th")
         self.s_ext = W.HTML()
         self.i_prep, self.i_maps = self._image(), self._image()
+        self.w_disc = W.Dropdown(options=[("measured tilts", "points"), ("interpolated, smooth", "smooth")], value="points",
+                                 description="discs", style=S, layout=_lay())
+        self.w_disc.observe(lambda _c: self.inten is not None and self._maps(), "value")
+        self.p2 = PatternPanel(self._show, self._pattern_source, [("measured", "data")], self.work_dir)
         self.w_shape = W.HTML()
         b = W.HBox([self._button("preview", self._preview, self.s_ext, "search"),
                     self._button("extract all patterns", self._extract, self.s_ext, "cogs", "primary"),
@@ -704,7 +762,7 @@ class App:
                     W.VBox([self.w_beam, self.w_basis, self.w_lag, self.w_smax, self.w_film, self.w_step, self.w_prof,
                             self.w_dist])]),
             b, W.HTML("<b>Intensities extracted before</b>: from the NOMAD project of tab 1, or from a file"), stored, up,
-            self.s_ext, self.i_prep, self.w_shape, self.i_shape, self.i_maps])
+            self.s_ext, self.i_prep, self.w_shape, self.i_shape, self.w_disc, self.i_maps, self.p2.box])
 
     def settings(self):
         lag = self.w_lag.value.strip()
@@ -928,22 +986,70 @@ class App:
         n = 8 if model is None else len(js)
         f = Figure(figsize=(14, 4.2), layout="constrained")
         ax = np.atleast_2d(f.subplots(2, n, sharex=True, sharey=True))
-        size = max(1.5, 5 * tilt_step(q.tilts) / np.ptp(q.tilts[:, 0]) * 40)
+        tilts = self._tilts_shown()
+        size = max(1.5, 5 * tilt_step(tilts) / np.ptp(tilts[:, 0]) * 40)
         kw = dict(s=size, cmap="viridis")
+        smooth = (self.m_disc if model is not None else self.w_disc).value == "smooth"
+        if smooth:
+            from .discs import Interpolator
+            ip = Interpolator(tilts)
+            x, y, A = ip(np.where(q.valid[:, js], q.I[:, js], np.nan), 120)
+            B = ip(np.where(q.valid[:, js], model[:, js], np.nan), 120)[2] if model is not None else None
+            ext = (x[0], x[-1], y[0], y[-1])
         for k, j in enumerate(js):
             v = q.valid[:, j]
             a = ax[k // n, k % n] if model is None else ax[0, k]
-            a.scatter(*q.tilts[v].T, c=np.sqrt(np.clip(q.I[v, j], 0, top[j])), vmin=0, vmax=np.sqrt(top[j]), **kw)
+            if smooth:
+                a.imshow(np.sqrt(np.clip(A[k], 0, top[j])), origin="lower", extent=ext, vmin=0, vmax=np.sqrt(top[j]),
+                         cmap="viridis", interpolation="bilinear")
+            else:
+                a.scatter(*tilts[v].T, c=np.sqrt(np.clip(q.I[v, j], 0, top[j])), vmin=0, vmax=np.sqrt(top[j]), **kw)
             a.set_title(" ".join(map(str, q.hkl[j])), fontsize=9)
             if model is not None:
-                ax[1, k].scatter(*q.tilts[v].T, c=np.sqrt(np.clip(model[v, j], 0, top[j])), vmin=0,
-                                 vmax=np.sqrt(top[j]), **kw)
+                if smooth:
+                    ax[1, k].imshow(np.sqrt(np.clip(B[k], 0, top[j])), origin="lower", extent=ext, vmin=0,
+                                    vmax=np.sqrt(top[j]), cmap="viridis", interpolation="bilinear")
+                else:
+                    ax[1, k].scatter(*tilts[v].T, c=np.sqrt(np.clip(model[v, j], 0, top[j])), vmin=0,
+                                     vmax=np.sqrt(top[j]), **kw)
         for a in ax.ravel():
             a.set_aspect("equal")
             a.tick_params(labelsize=7)
         ax[0, 0].set_ylabel("measured" if model is not None else "tilt y (mrad)")
         ax[1, 0].set_ylabel("fit" if model is not None else "tilt y (mrad)")
         self._show(img or self.i_maps, f)
+
+    _cmp = None
+
+    def _tilts_shown(self):
+        """Tilts of the intensities, as refined by the present fit if it belongs to them."""
+        from .discs import refined_tilts
+        f = self.fit
+        if f is not None and getattr(f, "inten", None) is self.inten:
+            try:
+                return refined_tilts(f)
+            except Exception:  # noqa: BLE001
+                pass
+        return self.inten.tilts
+
+    def _pattern_source(self, which):
+        """(I, tilts, hkl, frame, energy, title) for the whole pattern."""
+        q = self._need(self.inten, "extract or load the intensities first (tab 2)")
+        e = q.meta.get("energy_eV", 2e5)
+        refined = self.fit is not None and getattr(self.fit, "inten", None) is q
+        fr = self.fit.frame if refined else self.frame()
+        if which == "fit":
+            if not refined:
+                raise ValueError("fit first (tab 3): the simulated intensities come from the fit")
+            try:
+                I = self.fit.on_data(common=True)                               # one scale: smooth discs
+            except TypeError:
+                I = self.fit.on_data()
+            label = "simulated (fit)"
+        else:
+            I = np.where(q.valid, q.I, np.nan)
+            label = "measured"
+        return I, self._tilts_shown(), q.hkl, fr, e, label + (", refined tilts" if refined else "")
 
     def _store(self):
         q = self._need(self.inten, "extract the intensities first")
@@ -1037,6 +1143,11 @@ class App:
                     self._button("continue", lambda: self._run_fit(True), self.s_fit, "forward")])
         b_lc = W.HBox([self.m_lc, self.m_lce, self._button("L-curve", self._lcurve, self.s_fit, "line-chart")])
         self.pv3 = PotentialView(self._show, self._image())
+        self.m_disc = W.Dropdown(options=[("measured tilts", "points"), ("interpolated, smooth", "smooth")], value="points",
+                                 description="discs", style=S, layout=_lay())
+        self.m_disc.observe(lambda _c: self._cmp is not None and self._maps(self._cmp, self.i_cmp), "value")
+        self.p3 = PatternPanel(self._show, self._pattern_source, [("measured", "data"), ("simulated (fit)", "fit")],
+                               self.work_dir)
         self.box_layers = W.VBox([
             W.HTML("<small>The film is propagated layer by layer with all beams up to |g|. The maps of the uneven specimen and "
                    "the stacking are determined first, with the known structure; every start then uses this film. This "
@@ -1084,7 +1195,8 @@ class App:
                    "present fit (or a new one) for every weight from the same state, plots misfit against L1, and takes the "
                    "weight at the corner (largest curvature); the fit then holds that solution, and the weight is entered "
                    "above, for 'continue' and for the cluster.</small>"),
-            b, b_lc, self.s_fit, self.i_fit, self.i_stack, self.i_local, self.i_cmp, self.pv3.box, manual])
+            b, b_lc, self.s_fit, self.i_fit, self.i_stack, self.i_local, self.m_disc, self.i_cmp, self.p3.box,
+            self.pv3.box, manual])
 
     def _which_fields(self, _=None):
         """Show only the settings that matter for this model and selection."""
@@ -1343,6 +1455,7 @@ class App:
             if g is not None:
                 self._show(self.i_local, g)
         M = np.nan_to_num(f.on_data())
+        self._cmp = M
         self._maps(M, self.i_cmp)
         try:
             self.pv3.set(r["z"]["u_aligned"], r["z"]["hkl"], f.frame, f.model.opt.energy_eV, r["z"]["u_model"])

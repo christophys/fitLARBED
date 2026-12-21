@@ -362,12 +362,15 @@ class Fit:
         return self
 
     # ------------------------------------------------------------------ results
-    def on_data(self):
-        """Fitted intensities in the layout and on the scale of the data (patterns, reflections); NaN: not modelled."""
+    def on_data(self, common=False):
+        """Fitted intensities in the layout and on the scale of the data (patterns, reflections); NaN: not modelled.
+        common: one intensity scale for all patterns, also if the fit has one per pattern (smooth maps)."""
         bg = np.exp(self.log_bg.detach().cpu().numpy())[None] if self.o.background else 0.0
         Im, w, Io = self.model.simulate(), self.w.cpu().numpy(), self.I_np - bg
         s = ((w * Io * Im).sum(1) / np.maximum((w * Im * Im).sum(1), 1e-20))[:, None] if self.o.scale == "pattern" else \
             (self.s or 1.0)
+        if common and self.o.scale == "pattern":
+            s = float((w * Io * Im).sum() / max((w * Im * Im).sum(), 1e-20))
         M = np.full(self.inten.I.shape, np.nan)
         j = np.flatnonzero(self.col >= 0)
         M[:, self.col[j]] = ((Im * s + bg) * self.norm)[:, j]

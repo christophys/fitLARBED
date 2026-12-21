@@ -116,6 +116,13 @@ in 0.1° steps with arrows; the structure model with the same reflections shows 
 alone. The projection in the report uses the same formula along the zone axis with the fitted thickness (before, reflections of
 higher Laue zones were wrongly projected onto the plane).
 
+**Discs and the whole pattern** (`discs.py`; tabs 2 and 3). LARBED discs can be shown at the measured tilts or interpolated on a
+finer grid (Clough-Tocher, C¹; grid points farther than 1.2 tilt steps from the next tilt are left empty). *Draw the whole pattern*
+places every disc at λg, with the tilts of the crystal frame (as refined by the fit: tilt map, offset, tilt of single frames, local
+tilt), so that Bragg lines run normal to g; the discs are magnified to 0.94 of the shortest spot distance, and the figure states both
+scales (disc diameter in mrad of beam tilt, λ|g| of two neighbouring spots). Linear or logarithmic, min and max adjustable, measured or
+simulated (one intensity scale for all patterns); download as PNG with 300 dpi or PDF.
+
 ## Tests so far
 
 **β-Ga₂O₃, simulated** (`simulate.py`, `examples/ga2o3_fit.py`): abTEM frozen phonons, tilted crystal, 6 nm supercell
