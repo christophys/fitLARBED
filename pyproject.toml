@@ -14,11 +14,11 @@ authors = [{ name = "Christoph T. Koch" }]
 dependencies = ["numpy", "scipy", "h5py", "matplotlib", "torch", "paramiko>=3"]
 
 [project.optional-dependencies]
-app = ["ipywidgets>=8", "ipyvue>=1.10", "ase", "scikit-image", "emingest @ git+https://github.com/christophys/EMingest.git@df37f6d49eb23deb2399f8b1fdf374122f89a475"]
-web = ["ipywidgets>=8", "ase", "scikit-image", "solara==1.58.2", "solara-assets==1.58.2", "emingest @ git+https://github.com/christophys/EMingest.git@df37f6d49eb23deb2399f8b1fdf374122f89a475"]
-nomad = ["ipywidgets>=8", "ase", "scikit-image", "solara==1.58.2", "solara-assets==1.58.2", "httpx", "websockets", "emingest @ git+https://github.com/christophys/EMingest.git@df37f6d49eb23deb2399f8b1fdf374122f89a475"]
+app = ["ipywidgets>=8", "ipyvue>=1.10", "ase", "scikit-image", "emingest @ git+https://github.com/christophys/EMingest.git@f644fd635aeef3a789e4a986902b3b0ad9d8e6da"]
+web = ["ipywidgets>=8", "ase", "scikit-image", "solara==1.58.2", "solara-assets==1.58.2", "emingest @ git+https://github.com/christophys/EMingest.git@f644fd635aeef3a789e4a986902b3b0ad9d8e6da"]
+nomad = ["ipywidgets>=8", "ase", "scikit-image", "solara==1.58.2", "solara-assets==1.58.2", "httpx", "websockets", "emingest @ git+https://github.com/christophys/EMingest.git@f644fd635aeef3a789e4a986902b3b0ad9d8e6da"]
 simulate = ["abtem>=1.0.11; python_version >= '3.11'", "pyfftw"]
-dev = ["pytest", "ipywidgets>=8", "ipyvue>=1.10", "scikit-image", "emingest @ git+https://github.com/christophys/EMingest.git@df37f6d49eb23deb2399f8b1fdf374122f89a475"]
+dev = ["pytest", "ipywidgets>=8", "ipyvue>=1.10", "scikit-image", "emingest @ git+https://github.com/christophys/EMingest.git@f644fd635aeef3a789e4a986902b3b0ad9d8e6da"]
 
 [project.urls]
 Repository = "https://github.com/christophys/fitLARBED"
