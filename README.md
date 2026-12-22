@@ -8,9 +8,7 @@ stand-alone or inside NOMAD), on your computer or on a SLURM GPU cluster that pu
 
 ![Results](docs/results.png)
 
-The method goes back to G. Kornilov's [larbed-ann](https://git.physik.hu-berlin.de/kornilog/larbed-ann). This is a new
-implementation, not a copy of that code; structure factors agree with it to 5·10⁻⁷, and simulated or experimental data
-sets can be exchanged through the arrays of intensities.
+The method goes back to G. Kornilov's [larbed-ann](https://git.physik.hu-berlin.de/kornilog/larbed-ann); structure factors agree with it to 5·10⁻⁷, and simulated or experimental data sets can be exchanged through the arrays of intensities.
 
 ## Quick start
 
