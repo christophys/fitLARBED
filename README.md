@@ -95,6 +95,45 @@ alternates gradient steps with moves towards its own best point and the best of 
 all signs reversed, inverted structure) are brought together for this, and in the last 40 % the best solutions are refined in all their variants.
 On a cluster the fits exchange their best points through the job folder. A start from the known structure never takes part.
 
+**Phases from three-beam interference** (`triplet.py`, start *phases from three-beam interference*, `start="triplet"`).
+A start for the beam model that combines the scattering-path expansion of Koch, Ultramicroscopy 247, 113701 (2023) with the
+phase search of Hopkins et al., bioRxiv 2026.12.21.775898 (Sspence):
+1. thickness and |U_g| from the kinematic rocking curves |c1|²|U_g|² (one regression per disc for each trial thickness,
+   weighted with 1/C2);
+2. for every compared intensity the strongest paths 0 → h → g, with the coefficient 2 c1* c2 of the triplet
+   U_g* U_(g−h) U_h (c1 = T exp[0, x_g], c2 = T² exp[0, x_h, x_g], divided differences of the exponential);
+3. calibration against the full model: Bloch-wave intensities for random phase sets and their inverses are regressed on the
+   path sums, I_j = b_j + a_j x_j. b_j carries no phase information; r_j² (how well three beams describe this intensity, the
+   counterpart of comparing C2 with C1) weights the intensity;
+4. score Q = Σ_j f_j a_j x_j(φ) = Re Σ_t W_t exp(iΦ_t): the residuals from the baseline, with one multiplier per disc profiled
+   out, projected onto the predicted interference;
+5. simulated annealing (heat bath, 64 sets at once, the most strongly coupled quarter of the reflections first), ranking by
+   max_λ≤1 (2λQ − λ²H);
+6. the best set is refined with the full model.
+
+Synthetic β-Ga2O3 [010] (197 tilts within 40 mrad, 3 % noise, 291 complex U_g fitted, the origin shifted so that the phases
+are not 0 or π; misfit of the true structure 0.9):
+
+| thickness | start | misfit after 450 epochs | correlation with the truth |
+|---|---|---|---|
+| 20 Å | three-beam triplets | 1.07 | 0.77 |
+| 20 Å | random phases (same magnitudes and thickness) | 1.56 | 0.30 |
+| 40 Å | three-beam triplets | 4.25 | 0.43 |
+| 40 Å | random phases | 5.59 | 0.22 |
+
+After 150 epochs at 40 Å, four triplet starts reached misfits 5.70–5.97 and four random starts 7.26–8.02. The kinematic step
+found the thickness within 5 % and the stronger half of |U_g| within 7 %. The limit is physical: in a real structure the
+second-order paths add up coherently (|ψ2|/|ψ1| ≈ 0.7 at 15 Å, 1–2 at 40 Å for Ga2O3), so three beams describe the
+intensities at random phases well (r² ≈ 0.8 at 20 Å, 0.65 at 40 Å, 0.13 at 160 Å) but the true structure less and less. For
+MgO, where all strong triplets are zero, the score points the wrong way already at 8 Å. Use the start for thin specimens and
+light atoms, and always with several starts.
+
+**Re-linearisation** (`triplet.relinearise`, experimental). Around the current solution the same paths, calibrated with small
+random changes of all phases, predict the change of the misfit well (80 % of it for changes of 0.1–0.6 rad), but the phase
+sets annealed on this surrogate (moves of about 1 rad) raised the full misfit; at 40 Å no jump was kept in 5 cycles. Changing
+single phases in steps of 45° with the full model did not lower the misfit either: the fits that stay above the true misfit
+need many phases to change together.
+
 **Fit** (`fit.py`). Parameters: U_g (relative to the magnitude expected from the composition, with a weak prior of that
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
 is computed, not the matrix exponential; CPUs use a small C kernel, GPUs torch.

@@ -1088,6 +1088,7 @@ class App:
         self.m_t = _num(300.0, "thickness (Å)")
         self.m_nodes = _text("", "thickness histogram (Å)", placeholder="e.g. 60 120 200 300 430 600")
         self.m_start = dd([("random phases", "kinematic"), ("zero phases", "patterson"),
+                           ("phases from three-beam interference", "triplet"),
                            ("known structure", "structure"), ("known, disturbed by ±40 %", "disturbed"),
                            ("fully random", "random")], "kinematic", "start")
         how = [("independent of each other", "many"), ("particle swarm", "swarm")]
@@ -1473,6 +1474,7 @@ class App:
         self.h_seeds = _int(8, "random-phase starts")
         self.h_patt = W.Checkbox(value=True, description="plus one start with zero phases", indent=False)
         self.h_struct = W.Checkbox(value=True, description="plus one start from the known structure", indent=False)
+        self.h_trip = _int(0, "starts with phases from three-beam interference")
         self.h_time, self.h_par = _text(d["time_fit"], "time per fit"), _int(d["max_parallel"], "fits at the same time")
         self.h_clean = W.Checkbox(value=True, description="free the space on the cluster afterwards", indent=False)
         self.h_token = W.Password(description="token for the cluster", style=S, layout=_lay(),
@@ -1521,8 +1523,8 @@ class App:
             sec("Where the results go"), self.target.box,
             sec("Where the job runs"), self.hpc.settings_box,
             sec("The job"),
-            W.HBox([W.VBox([self.h_name, self.h_src, self.h_epochs, self.h_seeds, self.h_search, self.h_patt,
-                            self.h_struct]),
+            W.HBox([W.VBox([self.h_name, self.h_src, self.h_epochs, self.h_seeds, self.h_trip, self.h_search,
+                            self.h_patt, self.h_struct]),
                     W.VBox([self.h_time, self.h_par, self.h_token, self.h_clean])]), self.s_owner,
             W.HTML("<small><b>token for the cluster</b>: leave empty to have one made. If your NOMAD does not allow that: "
                    "NOMAD profile menu &gt; Settings &gt; Tokens, new token with the scopes uploads:read and "
@@ -1641,6 +1643,7 @@ class App:
             runs.append(dict(start="patterson", seed=0))
         if self.h_struct.value:
             runs.append(dict(start="structure", seed=0))
+        runs += [dict(start="triplet", seed=k) for k in range(max(0, self.h_trip.value))]
         if not runs:
             raise ValueError("at least one start is needed")
         search = self.h_search.value

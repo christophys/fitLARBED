@@ -69,7 +69,9 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
 ], "<p>The film (maps, stacking) is found first, with the known structure. All starts share it.</p>") + _part("Start and search", [
     ("start", "<i>random phases</i>: magnitudes from the data, random phases (random signs for real U). <i>zero phases</i>: the same with "
               "phases zero. <i>known structure</i>: values of the crystal in tab 1, a test of model and film. <i>known, disturbed</i>: "
-              "every value changed by up to 40 %. <i>fully random</i>: magnitudes from the composition only."),
+              "every value changed by up to 40 %. <i>fully random</i>: magnitudes from the composition only. <i>phases from three-beam interference</i>: thickness and magnitudes "
+              "from the kinematic rocking curves, phases from the three-beam paths of every intensity, calibrated against the full model "
+              "and annealed (Koch 2023; Hopkins et al. 2026). Better than random phases for thin specimens; beam model only."),
     ("number of starts", "Each has other random numbers. The one with the lowest misfit is shown."),
     ("several starts", "<i>independent</i>, or a <i>particle swarm</i>: for 60 % of the epochs every start is drawn towards its own best "
                        "point and the best of three others, then the best solutions and their variants are refined."),

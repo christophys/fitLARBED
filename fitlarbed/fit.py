@@ -30,7 +30,8 @@ class FitOptions:
     use_000: bool = False             # compare the direct beam, too (not if it is saturated)
     prior: float = 1e-3               # weight of sum |U/U_expected|^2 (Wilson prior)
     start: str = "kinematic"          # structure | disturbed (by up to 40 %) | kinematic |
-                                      # patterson (kinematic, zero phases) | random
+                                      # patterson (kinematic, zero phases) | random |
+                                      # triplet (phases from three-beam interference, triplet.py; beam model)
     refine_thickness: bool = True
     refine_offset: bool = True
     refine_tilt_map: bool = False     # 2 x 2 map of the tilts (rotation, scales, shear)
@@ -196,6 +197,12 @@ class Fit:
             u0 = kinematic_start(m, I, use, rng, mopt.centro)
             if fopt.start == "patterson":
                 u0 = np.abs(u0) + 0j
+        elif fopt.start == "triplet":
+            from .triplet import TripletOptions, triplet_start
+            self.set_u(kinematic_start(m, I, use, rng, mopt.centro))
+            r = triplet_start(self, TripletOptions(seed=fopt.seed))
+            u0, self.triplet = r["u"][0], {k: r[k] for k in ("gain", "lam", "Q", "H", "thickness")}
+            m.log_t.data = torch.tensor(float(np.log(r["thickness"])), device=m.dev)
         elif fopt.start == "disturbed":
             u0 = frame.crystal.ug(m.uhkl, mopt.energy_eV) * rng.uniform(.6, 1.4, len(m.uhkl))
         else:

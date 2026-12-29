@@ -495,6 +495,8 @@ class LayerFit(Fit):
             u = .5 * e * sign
             if kind == "kinematic":
                 u = np.where(np.isfinite(self.magnitudes()), np.nan_to_num(self.magnitudes()), .5 * e) * sign
+        elif kind == "triplet":
+            raise ValueError("the start from three-beam interference needs the beam model (not the layer model)")
         else:
             raise ValueError(f"unknown start {kind}")
         self.set_u(u)
