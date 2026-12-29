@@ -46,6 +46,12 @@ class FitOptions:
     kinematic_weight: float = 0.0     # fraction of the epochs in which weakly dynamical intensities weigh more
     l1: float = 0.0                   # weight of the L1 norm of the potential in real space (potential.Sparsity): favours
                                       # sharp peaks on a flat background; choose it with the L-curve (potential.l_curve)
+    flip_every: int = 0               # potential flipping (flipping.py) every so many epochs (0: off)
+    flip_until: float = 0.6           # ... during this fraction of the epochs; then the data alone
+    flip_k: float = 1.0               # threshold delta = k sigma(V)
+    flip_weight: float = 1.0          # weight of the flipped potential, relative to the median data curvature
+    flip_cycles: int = 20             # flip -> combine cycles per step (phase extension from the data-fixed reflections)
+    flip_band: bool = False           # band flipping (only -delta < V < delta)
 
 
 def kinematic_start(model, I, use, rng, centro):
@@ -352,6 +358,9 @@ class Fit:
             self.step_epoch(rng)
             if not np.isfinite(self.history[-1][0]):
                 raise FloatingPointError("the misfit is not finite: use a smaller step (lr)")
+            if self.o.flip_every > 0:
+                from .flipping import maybe_flip
+                maybe_flip(self)
             if hook:
                 hook(self)
             if progress and (self.epoch % every == 0 or self.epoch == end):

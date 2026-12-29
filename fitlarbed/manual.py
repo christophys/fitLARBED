@@ -72,6 +72,10 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
               "every value changed by up to 40 %. <i>fully random</i>: magnitudes from the composition only. <i>phases from three-beam interference</i>: thickness and magnitudes "
               "from the kinematic rocking curves, phases from the three-beam paths of every intensity, calibrated against the full model "
               "and annealed (Koch 2023; Hopkins et al. 2026). Better than random phases for thin specimens; beam model only."),
+    ("potential flipping", "Every so many epochs (0: off) the potential of the fitted U_g is flipped below k sigma (charge "
+                           "flipping of Oszlanyi & Suto), and the structure factors the data hardly fix -- mostly the high "
+                           "orders -- take the values of the flipped potential; those the data fix keep theirs. Active during "
+                           "the first 60 % of the epochs. Try every 10 epochs, k = 1, best together with the three-beam start."),
     ("number of starts", "Each has other random numbers. The one with the lowest misfit is shown."),
     ("several starts", "<i>independent</i>, or a <i>particle swarm</i>: for 60 % of the epochs every start is drawn towards its own best "
                        "point and the best of three others, then the best solutions and their variants are refined."),

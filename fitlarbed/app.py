@@ -1100,6 +1100,8 @@ class App:
         self.m_sym = W.Checkbox(value=True, description="equal U for equivalent reflections", indent=False)
         self.m_epochs, self.m_lr = _int(100, "epochs"), _num(0.02, "step (relative to |U|)")
         self.m_l1 = _num(0.0, "L1 weight (sharp peaks)")
+        self.m_flip = _int(0, "potential flipping every (epochs, 0: off)")
+        self.m_flipk = _num(1.0, "flipping threshold (k sigma)")
         self.m_lc = _text("0 0.1 0.3 1 3 10 30", "L-curve: weights")
         self.m_lce = _int(50, "L-curve: epochs per weight")
         self.m_scale = dd([("one per pattern", "pattern"), ("one for all", "global")], "pattern", "intensity scale")
@@ -1173,7 +1175,7 @@ class App:
             self.box_layers, self.s_ew, self.i_ew,
             W.HTML("<b>Model and fit</b>"),
             W.HBox([W.VBox([self.m_start, self.m_nstart, self.m_search, self.m_epochs, self.m_lr, self.m_kin, self.m_gdata,
-                            self.m_l1]),
+                            self.m_l1, self.m_flip, self.m_flipk]),
                     W.VBox([self.m_t, self.m_nodes, self.m_twin, self.m_method, self.m_abs, self.m_conv, self.m_convfit]),
                     W.VBox([self.m_scale, self.m_rel, self.m_floor, self.m_ft, self.m_fstep, self.m_bend, self.m_bg,
                             self.m_centro, self.s_centro])]),
@@ -1339,7 +1341,8 @@ class App:
                         rel_error=self.m_rel.value, floor=self.m_floor.value, g_data=self.m_gdata.value,
                         start=self.m_start.value, frame_tilt=self.m_ft.value, refine_tilt_map="tilt" not in field,
                         refine_offset="tilt" not in field, refine_convergence=self.m_convfit.value and self.m_conv.value > 0,
-                        kinematic_weight=self.m_kin.value, background=self.m_bg.value, l1=max(self.m_l1.value, 0.0))
+                        kinematic_weight=self.m_kin.value, background=self.m_bg.value, l1=max(self.m_l1.value, 0.0),
+                        flip_every=max(self.m_flip.value, 0), flip_k=self.m_flipk.value)
         return mo, fo
 
     def _fit_object(self):

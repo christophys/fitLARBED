@@ -134,6 +134,33 @@ sets annealed on this surrogate (moves of about 1 rad) raised the full misfit; a
 single phases in steps of 45° with the full model did not lower the misfit either: the fits that stay above the true misfit
 need many phases to change together.
 
+**Potential flipping** (`flipping.py`; tab 3 *potential flipping every … epochs*, `FitOptions.flip_every`). Charge flipping
+(Oszlányi & Sütő, Acta Cryst. A64, 123 (2008)) applied to the potential: every few epochs the fitted U_g give V(r) on a grid
+of the unit cell (3D, so reflections of higher Laue zones take part); with a floating constant (the unknown mean inner
+potential, F(0) of charge flipping) the part below δ = k σ(V) changes its sign, and the Fourier coefficients of the flipped
+map are combined with the fitted ones like two measurements, x ← (D x_fit + τ x_flip)/(D + τ). D is the curvature of the
+misfit for each structure factor (diagonal of the Gauss-Newton matrix, from random projections of the residual), τ = weight ×
+median(D). What the data fix firmly — the low orders — stays; what they hardly see — the high orders and weak couplings
+(D falls by 10⁶ from |g| < 0.3 to |g| > 2 Å⁻¹ for Ga2O3 [010]) — takes the value of the flipped potential. Each step runs
+20 cycles flip → combine with the fitted values as anchor (phase extension, section 9 of the paper); after `flip_until`
+(60 %) of the epochs the data alone decide. The implementation of G. Kornilov (larbed-ann, option `ChargeFlip`) flipped the
+real part of the zero-order potential below a fraction of its maximum and replaced all U_g after every epoch; here the data
+decide per reflection how much is replaced, and absorption is left to the fit.
+
+Synthetic Ga2O3 [010] as above, 450 epochs, flipping every 10 epochs with k = 1, weight 1:
+
+| thickness | start | without flipping: misfit / correlation | with flipping | high orders (1.4–2 / 2–3 Å⁻¹) without → with |
+|---|---|---|---|---|
+| 20 Å | three-beam triplets | 1.076 / 0.76 | **1.018 / 0.89** | 0.62 / 0.36 → 0.83 / 0.68 |
+| 20 Å | random phases | 1.61 / 0.26 | 1.55 / 0.38 | 0.30 / 0.24 → 0.33 / 0.34 |
+| 40 Å | three-beam triplets | 4.28 / 0.44 | **3.60 / 0.64** | 0.36 / −0.48 → 0.61 / 0.47 |
+| 40 Å | random phases | 5.64 / 0.21 | 5.49 / 0.24 | 0.24 / 0.11 → 0.19 / 0.12 |
+
+(misfit of the true structure 0.92 at 20 Å.) Weight 3 was worse (4.41), k = 0.6 a little worse (3.65). With the true |U_g|
+alone, 300 cycles of plain charge flipping from random phases reach correlations of 0.73–0.89 (k = 0.6); with the 54
+reflections below 1 Å⁻¹ known, flipping extends to 1–1.4 Å⁻¹ with correlation 0.88 (k = 1). Flipping does not correct
+wrong low orders: these are fixed by the data, and a wrong start stays wrong there — combine it with good starts.
+
 **Fit** (`fit.py`). Parameters: U_g (relative to the magnitude expected from the composition, with a weak prior of that
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
 is computed, not the matrix exponential; CPUs use a small C kernel, GPUs torch.
