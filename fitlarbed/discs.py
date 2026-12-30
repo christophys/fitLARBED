@@ -96,7 +96,7 @@ def default_range(I, hkl, scale):
 
 
 def pattern_figure(I, tilts, hkl, frame, energy_eV, gmax=1.0, scale="linear", vmin=None, vmax=None, n=160, size=9.0,
-                   title="", interp=None, cmap="magma"):
+                   title="", interp=None, cmap="magma", label="intensity (arb. u.)"):
     """The whole LARBED pattern: the disc of every reflection with |g| <= gmax (in the plane of the pattern) at λg, its
     intensity against the beam tilt on a fine grid.  The tilts are in the crystal frame, like g, so Bragg lines run normal
     to g.  The discs are magnified (they would be far smaller than the distances of the spots); the figure states both
@@ -171,7 +171,7 @@ def pattern_figure(I, tilts, hkl, frame, energy_eV, gmax=1.0, scale="linear", vm
         ax.text(p[0] + R * .72, p[1] + R * .72, " ".join(map(str, hkl[sel][k])), color="#cccccc", ha="center",
                 va="center", fontsize=fs * .7)
     cb = f.colorbar(im, ax=ax, shrink=.85, pad=.01)
-    cb.set_label("intensity (arb. u.)" + (", log scale" if scale == "log" else ""), fontsize=fs)
+    cb.set_label(label + (", log scale" if scale == "log" else ""), fontsize=fs)
     if title:
         ax.set_title(title, fontsize=fs)
     return f

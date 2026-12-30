@@ -44,3 +44,22 @@ def test_first_start_three_beam_then_random():
     f0 = _fit(q, start="triplet_first", seed=0, epochs=1)
     f1 = _fit(q, start="triplet_first", seed=1, epochs=1)
     assert "thickness" in f0.triplet and not hasattr(f1, "triplet")
+
+
+def test_collapsed_particle_starts_again():
+    from fitlarbed.search import Board, Particle
+    q = _q()
+    a = _fit(q, start="kinematic", epochs=60, seed=1)
+    b = _fit(q, start="kinematic", epochs=40, seed=2)
+    b.set_u(a.model.u() * np.exp(2j * np.pi * a.model.uhkl @ np.array([.25, .5, 0])))   # same solution, other origin
+    board, msgs = Board(), []
+    board.put(1, a.evaluate() * 0.5, b.model.u(), 0)                                  # a better particle there
+    p = Particle(a, board, 0, every=5, log=msgs.append)
+    u0 = a.model.u()
+    a.epoch = 5
+    p(a)
+    assert p.restarts == 1 and "starts again" in msgs[-1]
+    assert np.allclose(abs(a.model.u()), abs(u0), rtol=1e-5) and p.similarity(u0, a.model.u()) < 0.9
+    a.epoch = 10
+    p(a)                                                                              # on its own for `free` epochs
+    assert p.restarts == 1 and p.free_until == 25

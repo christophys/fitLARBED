@@ -107,8 +107,14 @@ class Variants:
 class Particle:
     """Swarm move for one fit; call it after every epoch (hook of Fit.run)."""
 
-    def __init__(self, fit, board, number, every=5, until=0.6, w=0.4, c1=0.5, c2=1.0, informants=3, log=None):
+    def __init__(self, fit, board, number, every=5, until=0.6, w=0.4, c1=0.5, c2=1.0, informants=3, log=None,
+                 restart=0.95, free=20, restarts=3):
+        """restart: a particle whose structure factors correlate by more than this with the best point of a better
+        particle (after the best origin and variant) has collapsed into its solution and starts again with random
+        phases (its magnitudes kept); it then moves on its own for `free` epochs, at most `restarts` times
+        (restart = 0: never)."""
         self.f, self.board, self.k, self.every, self.until = fit, board, number, max(2, every), until
+        self.restart, self.free, self.max_restarts, self.restarts, self.free_until = restart, free, restarts, 0, -1
         self.w, self.c1, self.c2, self.informants, self.log = w, c1, c2, informants, log
         self.rng = np.random.default_rng([fit.o.seed, number, 77])
         self.var = Variants(fit.model)
@@ -131,6 +137,14 @@ class Particle:
             self.settle(fit, seen)
             return
         others = [k for k in sorted(seen) if k != self.k]
+        if fit.epoch < self.free_until:                                          # after a restart: on its own
+            self.last = u
+            return
+        if (self.restart > 0 and self.restarts < self.max_restarts and fit.epoch + self.free < self.until * n):
+            for k in others:
+                if seen[k][0] <= L and self.similarity(seen[k][1], u) > self.restart:
+                    self.start_again(fit, u, k, seen[k][0], L)
+                    return
         if not others:
             self.last = u
             return
@@ -150,6 +164,21 @@ class Particle:
         if self.log:
             self.log(f"epoch {fit.epoch}: misfit {L:.3f}, own best {self.best[0]:.3f}, informant {kb}: "
                      f"{seen[kb][0]:.3f}; moved by {np.sqrt(np.mean(np.abs(v) ** 2)):.2f}")
+
+    def similarity(self, p, u):
+        a, b = self.x(self.var.align(p, u)), self.x(u)
+        return float((a * np.conj(b)).real.sum() / max(np.linalg.norm(a) * np.linalg.norm(b), 1e-30))
+
+    def start_again(self, fit, u, k, Lk, L):
+        n = len(u)
+        ph = self.rng.integers(0, 2, n) * np.pi if fit.model.opt.centro else self.rng.uniform(0, 2 * np.pi, n)
+        fit.set_u(np.abs(u) * np.exp(1j * ph))
+        fit.forget()
+        self.best, self.last = None, None
+        self.free_until, self.restarts = fit.epoch + self.free, self.restarts + 1
+        if self.log:
+            self.log(f"epoch {fit.epoch}: misfit {L:.3f} in the solution of particle {k} ({Lk:.3f}): starts again "
+                     f"with random phases ({self.restarts} of {self.max_restarts})")
 
     def settle(self, fit, seen):
         """End of the swarm: the particles share the best solutions and their variants among themselves and refine them."""

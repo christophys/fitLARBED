@@ -421,6 +421,15 @@ class Fit:
         M[:, self.col[j]] = ((Im * s + bg) * self.norm)[:, j]
         return M
 
+    def weights_on_data(self):
+        """The weights of the misfit (1 / variance, times the kinematic and the excitation weights) in the layout of the
+        data, normalised to their largest value; NaN: not compared."""
+        w = self.w.cpu().numpy()
+        M = np.full(self.inten.I.shape, np.nan)
+        j = np.flatnonzero(self.col >= 0)
+        M[:, self.col[j]] = np.where(w[:, j] > 0, w[:, j], np.nan)
+        return M / np.nanmax(M) if np.isfinite(M).any() else M
+
     def result(self):
         m = self.model
         rows = None

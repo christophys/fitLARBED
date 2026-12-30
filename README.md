@@ -179,6 +179,17 @@ None reached the misfit of the true structure. In each swarm four particles ende
 (12.8 and 19.0). Halves of the tilts halve the time and gave the same result for the synthetic data, a worse one for the
 abTEM data.
 
+**Restarts in the swarm.** A particle whose structure factors correlate by more than 0.95 (best origin and variant) with
+the best point of a better particle has collapsed into that solution: it starts again with random phases (magnitudes
+kept), moves on its own for 20 epochs, at most 3 times, and only during the swarm phase (the first 60 % of the epochs;
+afterwards the particles refine the best solutions and their variants on purpose). Tests (6 particles, 300 epochs,
+flipping): synthetic Ga2O3 40 Å, 8 restarts, best 4.35 (as without restarts), the others now in three different
+solutions (4.54, 7.47 and 7.51, 13.70 and 13.72); abTEM 300 K, 7 restarts, best 7.73 (7.74 without). The restarted
+particles found other local minima, none better than that of the three-beam start.
+
+**Weights.** Tab 3, whole pattern, *weights of the fit*: the weight of every compared intensity, 1/(σ² + (rel·I)² +
+(floor·max)²) times the kinematic and excitation weights, in the layout of the discs (`Fit.weights_on_data`).
+
 **Fit** (`fit.py`). Parameters: U_g (relative to the magnitude expected from the composition, with a weak prior of that
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
 is computed, not the matrix exponential; CPUs use a small C kernel, GPUs torch.

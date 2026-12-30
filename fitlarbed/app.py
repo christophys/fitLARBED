@@ -335,7 +335,8 @@ class PatternPanel:
             I, tilts, hkl, frame, e, label = self.source(self.which.value)
             num = lambda w: float(w.value) if w.value.strip() else None  # noqa: E731
             f = pattern_figure(I, tilts, hkl, frame, e, self.gmax.value, self.scale.value, num(self.vmin), num(self.vmax),
-                               self.n.value, title=label, interp=Interpolator(tilts))
+                               self.n.value, title=label, interp=Interpolator(tilts),
+                               **(dict(cmap="viridis", label="weight (relative)") if self.which.value == "weights" else {}))
             self._showfig(self.img, f)
             name = f"larbed_pattern_{self.which.value}_{self.scale.value}"
             links = []
@@ -1038,6 +1039,10 @@ class App:
         e = q.meta.get("energy_eV", 2e5)
         refined = self.fit is not None and getattr(self.fit, "inten", None) is q
         fr = self.fit.frame if refined else self.frame()
+        if which == "weights":
+            if not refined:
+                raise ValueError("fit first (tab 3): the weights are those of the fit")
+            return self.fit.weights_on_data(), self._tilts_shown(), q.hkl, fr, e, "weights of the misfit (relative)"
         if which == "fit":
             if not refined:
                 raise ValueError("fit first (tab 3): the simulated intensities come from the fit")
@@ -1151,7 +1156,8 @@ class App:
         self.m_disc = W.Dropdown(options=[("measured tilts", "points"), ("interpolated, smooth", "smooth")], value="points",
                                  description="discs", style=S, layout=_lay())
         self.m_disc.observe(lambda _c: self._cmp is not None and self._maps(self._cmp, self.i_cmp), "value")
-        self.p3 = PatternPanel(self._show, self._pattern_source, [("measured", "data"), ("simulated (fit)", "fit")],
+        self.p3 = PatternPanel(self._show, self._pattern_source,
+                               [("measured", "data"), ("simulated (fit)", "fit"), ("weights of the fit", "weights")],
                                self.work_dir)
         self.box_layers = W.VBox([
             W.HTML("<small>The film is propagated layer by layer with all beams up to |g|. The maps of the uneven specimen and "
