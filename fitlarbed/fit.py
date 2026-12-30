@@ -48,7 +48,8 @@ class FitOptions:
     refine_convergence: bool = False  # semi-angle of the illumination (model option convergence > 0 is the start)
     kinematic_weight: float = 0.0     # fraction of the epochs in which weakly dynamical intensities weigh more
                                       # (weights 1 / max_h C2, G. Kornilov), sliding to uniform
-    kinematic_fixed: bool = False     # ... the 1 / C2 weights during all epochs (as in Kornilov's larbed-ann)
+    kinematic_fixed: bool = True      # the 1 / C2 weights during all epochs (as in Kornilov's larbed-ann; with squares
+                                      # times the variance weights); kinematic_weight > 0 lets them slide to uniform instead
     loss: str = "squares"             # squares: weighted squares with 1 / (sigma^2 + (rel I)^2 + floor^2) |
                                       # poisson: Poisson deviance 2 W [b I_P - I_E + I_E log(I_E / (b I_P))] (Kornilov),
                                       # W = the 1 / C2 weights (else 1), b = sum W I_E / sum W I_P
@@ -275,7 +276,7 @@ class Fit:
         """Share of the 1 / C2 weights now (1 at the start, 0 at the end of the kinematic epochs)."""
         if self.kin is None:
             return 0.0
-        if self.o.kinematic_fixed:
+        if self.o.kinematic_weight <= 0:                      # kinematic_fixed alone: in all epochs
             return 1.0
         return 1.0 - min(1.0, self.epoch / max(self.o.kinematic_weight * self.o.epochs, 1e-9))
 

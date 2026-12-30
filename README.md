@@ -205,6 +205,18 @@ flipping, 300 epochs; misfit judged by weighted squares / correlation with the t
 | Poisson, 1/C2 weights (Kornilov) | 5.78 / 0.65 | 12.40 / 0.49 |
 | Poisson, uniform weights | 4.50 / 0.70 | 14.62 / 0.37 |
 
+**Default: variance × 1/C2 weights** (`kinematic_fixed=True`, tab 3 *1/C2 weights in all epochs* ticked). Three seeds
+of the three-beam start (flipping every 10 epochs, 300 epochs; misfit judged by variance-weighted squares / correlation):
+
+| | seed | variance weights | variance × 1/C2 |
+|---|---|---|---|
+| synthetic Ga2O3, 40 Å | 0, 1, 2 | 4.08 / 0.60, 3.61 / 0.67, 3.73 / 0.67 | 3.74 / 0.69, 3.68 / 0.68, 3.70 / 0.69 |
+| abTEM Ga2O3 300 K, 385 Å | 0, 1, 2 | 8.16 / 0.66, 11.96 / 0.38, 11.87 / 0.34 | 8.43 / 0.67, 8.84 / 0.51, **3.37 / 0.93** |
+
+With seed 2 on the abTEM data the fit found the structure: correlation 1.00, 1.00, 1.00, 0.99, 0.96 in the shells up to
+1.4 Å⁻¹ (0.65 and 0.36 above, where no intensities were measured), all Ga and O columns in place; the fit started from the
+true structure reaches 2.56. The synthetic 40 Å data were not solved by any seed (wrong lowest orders).
+
 **Fit** (`fit.py`). Parameters: U_g (relative to the magnitude expected from the composition, with a weak prior of that
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
 is computed, not the matrix exponential; CPUs use a small C kernel, GPUs torch.

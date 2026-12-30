@@ -1119,7 +1119,7 @@ class App:
         self.m_conv = _num(0.0, "convergence (mrad)")
         self.m_convfit = W.Checkbox(value=True, description="refine the convergence angle (if > 0)", indent=False)
         self.m_kin = _num(0.0, "kinematic weights until")
-        self.m_kinfix = W.Checkbox(value=False, description="1/C2 weights in all epochs", indent=False)
+        self.m_kinfix = W.Checkbox(value=True, description="1/C2 weights in all epochs", indent=False)
         self.m_loss = dd([("weighted squares", "squares"), ("Poisson deviance (Kornilov)", "poisson")], "squares",
                          "misfit")
         self.m_twin = dd([("none", ""), ("180° about the normal", "-1 0 0; 0 -1 0; 0 0 1")], "", "twin domains")
