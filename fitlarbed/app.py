@@ -334,9 +334,11 @@ class PatternPanel:
             self.msg.value = "<small>drawing …</small>"
             I, tilts, hkl, frame, e, label = self.source(self.which.value)
             num = lambda w: float(w.value) if w.value.strip() else None  # noqa: E731
-            f = pattern_figure(I, tilts, hkl, frame, e, self.gmax.value, self.scale.value, num(self.vmin), num(self.vmax),
+            weights = self.which.value == "weights"
+            f = pattern_figure(I, tilts, hkl, frame, e, self.gmax.value, "linear" if weights else self.scale.value,
+                               0.0 if weights else num(self.vmin), 1.0 if weights else num(self.vmax),
                                self.n.value, title=label, interp=Interpolator(tilts),
-                               **(dict(cmap="viridis", label="weight (relative)") if self.which.value == "weights" else {}))
+                               **(dict(cmap="viridis", label="weight (relative)") if weights else {}))
             self._showfig(self.img, f)
             name = f"larbed_pattern_{self.which.value}_{self.scale.value}"
             links = []
@@ -1117,6 +1119,9 @@ class App:
         self.m_conv = _num(0.0, "convergence (mrad)")
         self.m_convfit = W.Checkbox(value=True, description="refine the convergence angle (if > 0)", indent=False)
         self.m_kin = _num(0.0, "kinematic weights until")
+        self.m_kinfix = W.Checkbox(value=False, description="1/C2 weights in all epochs", indent=False)
+        self.m_loss = dd([("weighted squares", "squares"), ("Poisson deviance (Kornilov)", "poisson")], "squares",
+                         "misfit")
         self.m_twin = dd([("none", ""), ("180° about the normal", "-1 0 0; 0 -1 0; 0 0 1")], "", "twin domains")
         cb = lambda text: W.Checkbox(value=False, description=text, indent=False, layout=W.Layout(width="190px"))
         self.m_ftilt, self.m_fthick = cb("local crystal tilt"), cb("local thickness")
@@ -1182,7 +1187,8 @@ class App:
                     *([self.e_map] if self.e_map is not None else [])], layout=W.Layout(flex_flow="row wrap")),
             self.box_layers, self.s_ew, self.i_ew,
             W.HTML("<b>Model and fit</b>"),
-            W.HBox([W.VBox([self.m_start, self.m_nstart, self.m_search, self.m_epochs, self.m_lr, self.m_kin, self.m_gdata,
+            W.HBox([W.VBox([self.m_start, self.m_nstart, self.m_search, self.m_epochs, self.m_lr, self.m_loss, self.m_kin,
+                            self.m_kinfix, self.m_gdata,
                             self.m_l1, self.m_flip, self.m_flipk, self.m_subset, self.m_subset_every]),
                     W.VBox([self.m_t, self.m_nodes, self.m_twin, self.m_method, self.m_abs, self.m_conv, self.m_convfit]),
                     W.VBox([self.m_scale, self.m_rel, self.m_floor, self.m_ft, self.m_fstep, self.m_bend, self.m_bg,
@@ -1349,7 +1355,8 @@ class App:
                         rel_error=self.m_rel.value, floor=self.m_floor.value, g_data=self.m_gdata.value,
                         start=self.m_start.value, frame_tilt=self.m_ft.value, refine_tilt_map="tilt" not in field,
                         refine_offset="tilt" not in field, refine_convergence=self.m_convfit.value and self.m_conv.value > 0,
-                        kinematic_weight=self.m_kin.value, background=self.m_bg.value, l1=max(self.m_l1.value, 0.0),
+                        kinematic_weight=self.m_kin.value, kinematic_fixed=self.m_kinfix.value, loss=self.m_loss.value,
+                        background=self.m_bg.value, l1=max(self.m_l1.value, 0.0),
                         flip_every=max(self.m_flip.value, 0), flip_k=self.m_flipk.value,
                         subset=min(max(self.m_subset.value, 0.01), 1.0), subset_every=max(self.m_subset_every.value, 1))
         return mo, fo

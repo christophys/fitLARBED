@@ -190,6 +190,21 @@ particles found other local minima, none better than that of the three-beam star
 **Weights.** Tab 3, whole pattern, *weights of the fit*: the weight of every compared intensity, 1/(σ² + (rel·I)² +
 (floor·max)²) times the kinematic and excitation weights, in the layout of the discs (`Fit.weights_on_data`).
 
+**Misfit and weights after G. Kornilov.** `loss="poisson"`: the Poisson deviance 2 W [βI_P − I_E + I_E log(I_E/(βI_P))]
+(the log-likelihood of Kornilov's larbed-ann, offset so that a perfect fit gives 0), β = ΣW I_E / ΣW I_P (Kornilov's
+β = ΣI_E/ΣI_P when W is uniform), W = (1/max_h C2)/max(…) with `kinematic_fixed` (else 1). With `loss="squares"` (default),
+`kinematic_fixed` multiplies the variance weights 1/(σ² + (rel·I)² + floor²) by the 1/C2 weights in all epochs (combined
+weighting); `kinematic_weight` lets them slide to uniform instead. C2 = T² exp[0, Tb_h, Tb_g] is Kornilov's C²_{n,j,m}
+for b_m = 0 (identical expressions). The optimiser is Adam with warm-up and cosine decay. Tests (one three-beam start,
+flipping, 300 epochs; misfit judged by weighted squares / correlation with the truth):
+
+| | synthetic Ga2O3, 40 Å | abTEM Ga2O3 300 K, 385 Å |
+|---|---|---|
+| squares, variance weights | 4.08 / 0.60 | 8.16 / 0.66 |
+| squares, variance × 1/C2 weights | **3.74 / 0.69** | 8.43 / **0.67** |
+| Poisson, 1/C2 weights (Kornilov) | 5.78 / 0.65 | 12.40 / 0.49 |
+| Poisson, uniform weights | 4.50 / 0.70 | 14.62 / 0.37 |
+
 **Fit** (`fit.py`). Parameters: U_g (relative to the magnitude expected from the composition, with a weak prior of that
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
 is computed, not the matrix exponential; CPUs use a small C kernel, GPUs torch.

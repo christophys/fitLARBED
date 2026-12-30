@@ -47,6 +47,11 @@ class FitOptions:
     robust: float = 0.0               # > 0: Geman-McClure limit in units of sigma
     refine_convergence: bool = False  # semi-angle of the illumination (model option convergence > 0 is the start)
     kinematic_weight: float = 0.0     # fraction of the epochs in which weakly dynamical intensities weigh more
+                                      # (weights 1 / max_h C2, G. Kornilov), sliding to uniform
+    kinematic_fixed: bool = False     # ... the 1 / C2 weights during all epochs (as in Kornilov's larbed-ann)
+    loss: str = "squares"             # squares: weighted squares with 1 / (sigma^2 + (rel I)^2 + floor^2) |
+                                      # poisson: Poisson deviance 2 W [b I_P - I_E + I_E log(I_E / (b I_P))] (Kornilov),
+                                      # W = the 1 / C2 weights (else 1), b = sum W I_E / sum W I_P
     l1: float = 0.0                   # weight of the L1 norm of the potential in real space (potential.Sparsity): favours
                                       # sharp peaks on a flat background; choose it with the L-curve (potential.l_curve)
     flip_every: int = 0               # potential flipping (flipping.py) every so many epochs (0: off)
@@ -186,9 +191,13 @@ class Fit:
         w = use / (sg ** 2 + (fopt.rel_error * I) ** 2 + fopt.floor ** 2)
         f = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=dev)
         self.I, self.w, self.use, self.n_obs = f(I), f(w), use, int(use.sum())
+        if fopt.loss not in ("squares", "poisson"):
+            raise ValueError(f"unknown loss {fopt.loss}")
+        self.wp = f(use.astype(float))                                    # weights of the Poisson deviance
+        self.kin_raw = None
         self.log_bg = torch.nn.Parameter(torch.full((len(m.hkl),), -7.0, device=dev), requires_grad=fopt.background)
         self.kin = None
-        if fopt.kinematic_weight > 0:
+        if fopt.kinematic_weight > 0 or fopt.kinematic_fixed:
             c2 = second_order(m, self.mean_thickness())
             if mopt.rods:                                    # smallest value of the rod's reflections
                 q = np.full((len(c2), m.rod.max() + 1), np.inf)
@@ -198,6 +207,7 @@ class Fit:
             lim = np.quantile(k[use], 0.99)
             k = np.minimum(k, lim)
             self.kin = f(k * (w * use).sum() / max((w * k).sum(), 1e-30))        # same total weight
+            self.kin_raw = f(k / max(k[use].max(), 1e-30))                        # W = W* / max W* (Kornilov)
         self.I_np, self.epoch, self.s, self.history = I, 0, None, []
         rng = np.random.default_rng(fopt.seed)
         self.subset_rng, self.subset_now = np.random.default_rng([fopt.seed, 4242]), None
@@ -261,14 +271,49 @@ class Fit:
         self.opt = torch.optim.Adam([g for g in gr if g["params"]])
         self.lr0 = [g["lr"] for g in self.opt.param_groups]
 
+    def kin_blend(self):
+        """Share of the 1 / C2 weights now (1 at the start, 0 at the end of the kinematic epochs)."""
+        if self.kin is None:
+            return 0.0
+        if self.o.kinematic_fixed:
+            return 1.0
+        return 1.0 - min(1.0, self.epoch / max(self.o.kinematic_weight * self.o.epochs, 1e-9))
+
+    def weights_now(self, p=None):
+        """Weights of the misfit terms now (patterns p): squares: 1 / variance times the C2 share; poisson: W."""
+        p = slice(None) if p is None else p
+        w = self.wp[p] if self.o.loss == "poisson" else self.w[p]
+        a = self.kin_blend()
+        if a > 0:
+            k = (self.kin_raw if self.o.loss == "poisson" else self.kin)[p]
+            w = w * (a * k + (1 - a))
+        return w
+
+    def scale_sums(self, Im, p):
+        w = self.weights_now(p)
+        if self.o.loss == "poisson":
+            return (w * self.I[p]).sum(), (w * Im).sum()
+        return (w * self.I[p] * Im).sum(), (w * Im * Im).sum()
+
     def _misfit(self, p, sums):
-        """Sum of weighted squares of the patterns p with the current scale."""
-        Im, Io, w = self.model.intensities(p), self.I[p], self.w[p]
+        """Sum of weighted squares (or Poisson deviances) of the patterns p with the current scale."""
+        Im, Io, w = self.model.intensities(p), self.I[p], self.weights_now(p)
         if self.o.background:
             Io = Io - torch.exp(self.log_bg)[None]
-        if self.kin is not None:
-            b = min(1.0, self.epoch / max(self.o.kinematic_weight * self.o.epochs, 1e-9))     # slides to uniform
-            w = w * ((1 - b) * self.kin[p] + b)
+        if self.o.loss == "poisson":
+            if self.o.scale == "pattern":
+                s = ((w * Io).sum(1) / (w * Im).sum(1).clamp_min(1e-20))[:, None]
+            else:
+                with torch.no_grad():
+                    sums[0] += float((w * Io).sum())
+                    sums[1] += float((w * Im).sum())
+                s = self.s if self.s else sums[0] / max(sums[1], 1e-20)
+            mu, y = (s * Im).clamp_min(1e-8), Io.clamp_min(0)
+            d = 2 * w * (mu - y + y * torch.log(y.clamp_min(1e-12) / mu))
+            with torch.no_grad():
+                sums[2] += float(((Io - s * Im).abs() * (w > 0)).sum())
+                sums[3] += float((self.I[p] * (w > 0)).sum())
+            return d.sum()
         if self.o.scale == "pattern":
             s = ((w * Io * Im).sum(1) / (w * Im * Im).sum(1).clamp_min(1e-20))[:, None]
         else:
@@ -358,7 +403,8 @@ class Fit:
             with torch.no_grad():
                 if self.o.scale != "pattern" and not self.s:
                     Im = torch.cat([self.model.intensities(p[c:c + chunk]) for c in range(0, len(p), chunk)])
-                    self.s = float((self.w[p] * self.I[p] * Im).sum() / (self.w[p] * Im * Im).sum().clamp_min(1e-20))
+                    a, b = self.scale_sums(Im, p)
+                    self.s = float(a / b.clamp_min(1e-20))
                 t = sum(float(self._misfit(p[c:c + chunk], sums)) for c in range(0, len(p), chunk))
         finally:
             self.kin = kin
@@ -422,9 +468,10 @@ class Fit:
         return M
 
     def weights_on_data(self):
-        """The weights of the misfit (1 / variance, times the kinematic and the excitation weights) in the layout of the
-        data, normalised to their largest value; NaN: not compared."""
-        w = self.w.cpu().numpy()
+        """The weights of the misfit terms now (squares: 1 / variance times the share of the 1 / C2 weights; poisson:
+        W) in the layout of the data, normalised to their largest value; NaN: not compared."""
+        with torch.no_grad():
+            w = self.weights_now().cpu().numpy()
         M = np.full(self.inten.I.shape, np.nan)
         j = np.flatnonzero(self.col >= 0)
         M[:, self.col[j]] = np.where(w[:, j] > 0, w[:, j], np.nan)

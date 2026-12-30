@@ -388,6 +388,9 @@ class LayerFit(Fit):
         f = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=dev)
         self.I, self.w, self.use, self.n_obs, self.I_np = f(I), f(w), use, int(use.sum()), I
         self.kin, self.s = None, 1.0
+        self.wp, self.kin_raw = self.w, None
+        if fopt.loss != "squares":
+            raise ValueError("the layer model fits weighted squares only (loss 'squares')")
         self.log_bg = torch.nn.Parameter(torch.full((len(m.hkl),), -4.0, device=dev), requires_grad=fopt.background)
         self.ref = frame.crystal.ug(m.uhkl, mopt.energy_eV)
         self.thickness0, self.epoch, self.history, self.notes = thickness, 0, [], []
