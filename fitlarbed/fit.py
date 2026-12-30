@@ -22,6 +22,8 @@ class FitOptions:
     lr: float = 0.02                  # step of U_g relative to the expected |U_g| at this |g|
     lr_geometry: float = 0.01         # step of ln(thickness), spread; tilt offset in units of 0.1 mrad * 10
     batch: int = 0                    # patterns per step (0: all; smaller = stochastic, faster per epoch)
+    subset: float = 1.0               # fraction of the patterns (tilts) fitted; < 1: a random subset, drawn anew every
+    subset_every: int = 5             # ... so many epochs, other subsets for other seeds (the misfit reported: all)
     scale: str = "global"             # or "pattern": one intensity scale per pattern
     rel_error: float = 0.05           # error model: sigma^2 + (rel_error I)^2 + (floor I_max)^2
     floor: float = 1e-4
@@ -31,7 +33,8 @@ class FitOptions:
     prior: float = 1e-3               # weight of sum |U/U_expected|^2 (Wilson prior)
     start: str = "kinematic"          # structure | disturbed (by up to 40 %) | kinematic |
                                       # patterson (kinematic, zero phases) | random |
-                                      # triplet (phases from three-beam interference, triplet.py; beam model)
+                                      # triplet (phases from three-beam interference, triplet.py; beam model) |
+                                      # triplet_first (seed 0: triplet, other seeds: kinematic)
     refine_thickness: bool = True
     refine_offset: bool = True
     refine_tilt_map: bool = False     # 2 x 2 map of the tilts (rotation, scales, shear)
@@ -197,19 +200,30 @@ class Fit:
             self.kin = f(k * (w * use).sum() / max((w * k).sum(), 1e-30))        # same total weight
         self.I_np, self.epoch, self.s, self.history = I, 0, None, []
         rng = np.random.default_rng(fopt.seed)
-        if fopt.start == "structure":
+        self.subset_rng, self.subset_now = np.random.default_rng([fopt.seed, 4242]), None
+        kind = fopt.start
+        if kind == "triplet_first":
+            kind = "triplet" if fopt.seed == 0 else "kinematic"
+        if kind == "structure":
             u0 = frame.crystal.ug(m.uhkl, mopt.energy_eV)
-        elif fopt.start in ("kinematic", "patterson"):
+        elif kind in ("kinematic", "patterson"):
             u0 = kinematic_start(m, I, use, rng, mopt.centro)
-            if fopt.start == "patterson":
+            if kind == "patterson":
                 u0 = np.abs(u0) + 0j
-        elif fopt.start == "triplet":
+        elif kind == "triplet":
             from .triplet import TripletOptions, triplet_start
-            self.set_u(kinematic_start(m, I, use, rng, mopt.centro))
-            r = triplet_start(self, TripletOptions(seed=fopt.seed))
-            u0, self.triplet = r["u"][0], {k: r[k] for k in ("gain", "lam", "Q", "H", "thickness")}
-            m.log_t.data = torch.tensor(float(np.log(r["thickness"])), device=m.dev)
-        elif fopt.start == "disturbed":
+            u0 = kinematic_start(m, I, use, rng, mopt.centro)
+            self.set_u(u0)
+            try:
+                r = triplet_start(self, TripletOptions(seed=fopt.seed))
+            except ValueError as e:                  # twins or rods: not (yet) possible
+                if fopt.start != "triplet_first":
+                    raise
+                self.triplet = dict(skipped=str(e))
+            else:
+                u0, self.triplet = r["u"][0], {k: r[k] for k in ("gain", "lam", "Q", "H", "thickness")}
+                m.log_t.data = torch.tensor(float(np.log(r["thickness"])), device=m.dev)
+        elif kind == "disturbed":
             u0 = frame.crystal.ug(m.uhkl, mopt.energy_eV) * rng.uniform(.6, 1.4, len(m.uhkl))
         else:
             ph = rng.integers(0, 2, len(m.env)) * np.pi if mopt.centro else rng.uniform(0, 2 * np.pi, len(m.env))
@@ -270,16 +284,31 @@ class Fit:
             sums[3] += float((self.I[p] * (w > 0)).sum())
         return d2.sum()
 
+    def patterns(self):
+        """The patterns fitted in this epoch: all, or the current random subset (o.subset < 1)."""
+        o, P = self.o, len(self.I)
+        if not 0 < o.subset < 1:
+            return None
+        if self.subset_now is None or self.epoch % max(o.subset_every, 1) == 0:
+            n = max(1, int(round(o.subset * P)))
+            self.subset_now = np.sort(self.subset_rng.choice(P, n, replace=False))
+        return self.subset_now
+
     def step_epoch(self, rng):
         o, P = self.o, len(self.I)
-        order = rng.permutation(P) if o.batch else self.model.order
-        size = o.batch or P
+        sub = self.patterns()
+        if sub is None:
+            order = rng.permutation(P) if o.batch else self.model.order
+        else:
+            order = rng.permutation(sub) if o.batch else self.model.order[np.isin(self.model.order, sub)]
+        Ps = len(order)
+        size = o.batch or Ps
         total, sums = 0.0, [0.0] * 4
         f = 0.5 * (1 + np.cos(np.pi * min(1.0, self.epoch / max(o.epochs, 1)))) * 0.95 + 0.05
         warm = min(1.0, (self.epoch + 1) / 10)
         for g, l in zip(self.opt.param_groups, self.lr0):
             g["lr"] = float(l * f * warm)
-        for a in range(0, P, size):
+        for a in range(0, Ps, size):
             b = order[a:a + size]
             self.opt.zero_grad()
             self.model.bend_shift = float(rng.uniform(-.5, .5)) if len(self.model.opt.bend) else 0.0
@@ -287,7 +316,7 @@ class Fit:
                 q = np.sort(b[c:c + self.model.opt.chunk]) if o.batch else b[c:c + self.model.opt.chunk]
                 L = self._misfit(q, sums) / self.n_obs * (P / len(b))
                 L.backward()
-                total += float(L.detach()) * len(b) / P
+                total += float(L.detach()) * len(b) / Ps
             if o.prior > 0:
                 (o.prior * (self.model.x ** 2).sum(1).mean()).backward()
             if o.l1 > 0:

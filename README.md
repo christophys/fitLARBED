@@ -161,6 +161,24 @@ alone, 300 cycles of plain charge flipping from random phases reach correlations
 reflections below 1 Å⁻¹ known, flipping extends to 1–1.4 Å⁻¹ with correlation 0.88 (k = 1). Flipping does not correct
 wrong low orders: these are fixed by the data, and a wrong start stays wrong there — combine it with good starts.
 
+**Starts and random subsets of tilts.** The default start (*three-beam phases, further starts random*, `start="triplet_first"`)
+gives the first start (seed 0) three-beam phases and all further starts — independent or in the particle swarm, also the
+runs of a cluster job — random phases; with twins or rods the first start is random as well. `FitOptions.subset < 1` fits a
+random fraction of the tilts, drawn anew every `subset_every` epochs and different for every start; the misfit used to
+compare starts is always that of all tilts. Tests, 300 epochs, flipping every 10 epochs (misfit / correlation, time on one
+CPU core):
+
+| | synthetic Ga2O3, 40 Å (true structure 0.86) | abTEM Ga2O3 300 K, 385 Å (fit from the true structure 2.56) |
+|---|---|---|
+| one start (three-beam), all tilts | 4.08 / 0.60, 7 min | 8.16 / 0.66, 8 min |
+| one start, random halves of the tilts | 4.15 / 0.61, 4 min | 11.34 / 0.40, 7 min |
+| swarm of 6 (1 three-beam + 5 random), all tilts | 4.35 / 0.51, 36 min | 7.74 / 0.57, 53 min |
+| swarm of 6, random halves | 4.46 / 0.51, 22 min | 9.53 / 0.38, 39 min |
+
+None reached the misfit of the true structure. In each swarm four particles ended in the same solution and two higher up
+(12.8 and 19.0). Halves of the tilts halve the time and gave the same result for the synthetic data, a worse one for the
+abTEM data.
+
 **Fit** (`fit.py`). Parameters: U_g (relative to the magnitude expected from the composition, with a weak prior of that
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
 is computed, not the matrix exponential; CPUs use a small C kernel, GPUs torch.

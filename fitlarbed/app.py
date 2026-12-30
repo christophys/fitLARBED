@@ -1087,10 +1087,12 @@ class App:
         self.s_centro = W.HTML()
         self.m_t = _num(300.0, "thickness (Å)")
         self.m_nodes = _text("", "thickness histogram (Å)", placeholder="e.g. 60 120 200 300 430 600")
-        self.m_start = dd([("random phases", "kinematic"), ("zero phases", "patterson"),
-                           ("phases from three-beam interference", "triplet"),
+        self.m_start = dd([("three-beam phases, further starts random", "triplet_first"), ("random phases", "kinematic"),
+                           ("zero phases", "patterson"), ("phases from three-beam interference (all starts)", "triplet"),
                            ("known structure", "structure"), ("known, disturbed by ±40 %", "disturbed"),
-                           ("fully random", "random")], "kinematic", "start")
+                           ("fully random", "random")], "triplet_first", "start")
+        self.m_subset = _num(1.0, "fraction of the tilts fitted")
+        self.m_subset_every = _int(5, "new random subset every (epochs)")
         how = [("independent of each other", "many"), ("particle swarm", "swarm")]
         self.m_nstart, self.m_search = _int(1, "number of starts"), dd(how, "many", "several starts")
         self.h_search = dd(how, "swarm", "several starts")
@@ -1175,7 +1177,7 @@ class App:
             self.box_layers, self.s_ew, self.i_ew,
             W.HTML("<b>Model and fit</b>"),
             W.HBox([W.VBox([self.m_start, self.m_nstart, self.m_search, self.m_epochs, self.m_lr, self.m_kin, self.m_gdata,
-                            self.m_l1, self.m_flip, self.m_flipk]),
+                            self.m_l1, self.m_flip, self.m_flipk, self.m_subset, self.m_subset_every]),
                     W.VBox([self.m_t, self.m_nodes, self.m_twin, self.m_method, self.m_abs, self.m_conv, self.m_convfit]),
                     W.VBox([self.m_scale, self.m_rel, self.m_floor, self.m_ft, self.m_fstep, self.m_bend, self.m_bg,
                             self.m_centro, self.s_centro])]),
@@ -1342,7 +1344,8 @@ class App:
                         start=self.m_start.value, frame_tilt=self.m_ft.value, refine_tilt_map="tilt" not in field,
                         refine_offset="tilt" not in field, refine_convergence=self.m_convfit.value and self.m_conv.value > 0,
                         kinematic_weight=self.m_kin.value, background=self.m_bg.value, l1=max(self.m_l1.value, 0.0),
-                        flip_every=max(self.m_flip.value, 0), flip_k=self.m_flipk.value)
+                        flip_every=max(self.m_flip.value, 0), flip_k=self.m_flipk.value,
+                        subset=min(max(self.m_subset.value, 0.01), 1.0), subset_every=max(self.m_subset_every.value, 1))
         return mo, fo
 
     def _fit_object(self):
@@ -1474,10 +1477,11 @@ class App:
                                          ("intensities extracted here (tab 2)", "npz")], value="raw",
                                 description="input", style=S, layout=_lay("460px"))
         self.h_epochs = _int(1500, "epochs")
-        self.h_seeds = _int(8, "random-phase starts")
+        self.h_seeds = _int(8, "starts")
         self.h_patt = W.Checkbox(value=True, description="plus one start with zero phases", indent=False)
         self.h_struct = W.Checkbox(value=True, description="plus one start from the known structure", indent=False)
-        self.h_trip = _int(0, "starts with phases from three-beam interference")
+        self.h_trip = W.Checkbox(value=True, description="the first start with three-beam phases, the others random",
+                                 indent=False)
         self.h_time, self.h_par = _text(d["time_fit"], "time per fit"), _int(d["max_parallel"], "fits at the same time")
         self.h_clean = W.Checkbox(value=True, description="free the space on the cluster afterwards", indent=False)
         self.h_token = W.Password(description="token for the cluster", style=S, layout=_lay(),
@@ -1554,7 +1558,8 @@ class App:
         folder = f"{self._jobs_folder()}/{c['name']}"
         if not t.w_readme.value or t.readme_exists(folder):
             return
-        par = [("epochs", self.h_epochs.value), ("random-phase starts", self.h_seeds.value),
+        par = [("epochs", self.h_epochs.value), ("starts", self.h_seeds.value),
+               ("first start three-beam phases", self.h_trip.value),
                ("search", self.h_search.value), ("input", self.h_src.value), ("crystal", self.w_crystal.value)]
         inputs = [(f"NOMAD {self.source.url} upload {u}: {p}", "LARBED scan") for u, p in self.sources if u] or \
                  [("intensities extracted in the dashboard (intensities.npz)", "")]
@@ -1641,12 +1646,12 @@ class App:
                              "same NOMAD for the results (tab 4)")
         mo, fo = self.options()
         fo.epochs = self.h_epochs.value
-        runs = [dict(start="kinematic", seed=k) for k in range(max(0, self.h_seeds.value))]
+        runs = [dict(start="triplet_first" if self.h_trip.value else "kinematic", seed=k)
+                for k in range(max(0, self.h_seeds.value))]
         if self.h_patt.value:
             runs.append(dict(start="patterson", seed=0))
         if self.h_struct.value:
             runs.append(dict(start="structure", seed=0))
-        runs += [dict(start="triplet", seed=k) for k in range(max(0, self.h_trip.value))]
         if not runs:
             raise ValueError("at least one start is needed")
         search = self.h_search.value
