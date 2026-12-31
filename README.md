@@ -235,7 +235,7 @@ weights, flipping every 10 epochs (misfit / correlation; the fit from the true s
 | three-beam | 34.80 / 0.57 | **23.37 / 0.87** |
 | phases near 0 | **32.61 / 0.90** | 25.62 / 0.76 |
 | random (seed 2) | 33.92 / 0.63 | 25.99 / 0.65 |
-| 9–10 more random starts | 1 of 9 solved (32.61 / 0.91) | 3 of 10 solved (23.37–23.53 / 0.87–0.88) |
+| 10 more random starts | 1 of 10 solved (32.61 / 0.91) | 3 of 10 solved (23.37–23.53 / 0.87–0.88) |
 
 Every solved start has the misfit of the fit from the true structure, every failed one a higher misfit: with several
 starts the lowest misfit picks the solution. Without flipping no start was solved (even the fit from the true structure
