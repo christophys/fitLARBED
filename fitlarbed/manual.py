@@ -87,19 +87,24 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
     ("number of starts", "Each has other random numbers. With the start 'three-beam phases, then phases near 0, then "
                          "random' the first start has three-beam phases, the second phases within +-0.01 rad of zero, "
                          "all others random phases."),
-    ("several starts", "<i>independent</i>, or a <i>particle swarm</i>: for 60 % of the epochs every start is drawn towards its own best "
-                       "point and the best of three others, then the best solutions and their variants are refined."),
+    ("several starts", "<i>independent</i>: separate fits; the one with the lowest misfit is shown. <i>particle swarm</i>: for the "
+                       "first 60 % of the epochs every start is drawn again and again towards its own best point and towards the "
+                       "best of three others; then they refine the best solutions and their variants (other origin, reversed "
+                       "signs). Starts that collapse onto a better one begin again with random phases."),
     ("epochs", "One epoch uses every pattern once (large scans with the layer model: a part of them, in turns)."),
     ("step", "Change of U per step, relative to the expected |U|. 0.02 is usual. Smaller if the misfit jumps."),
     ("kinematic weights until", "Share of the epochs (0 to 1) in which intensities with little multiple scattering count more (after "
-                                "G. Kornilov). Try 0.5 for random phases. The misfit may rise meanwhile. 0 = off."),
+                                "G. Kornilov, 1/C₂); helps fits that start from random phases. Try 0.5. While the weights change, the misfit may rise; "
+                                "compare only its final values. 0 = off."),
     ("compare |g| ≤", "Only reflections up to this length are compared with the data; 0 = all."),
     ("L1 weight (sharp peaks)", "Weight of the L1 norm of the potential in real space; favours sharp atoms on a flat background "
-                                "and suppresses noise in the potential. 0 = off. Find it with <i>L-curve</i>; it is also "
-                                "used by cluster jobs."),
+                                "and suppresses noise in the potential: it adds the mean absolute deviation of the potential from its median, "
+                                "relative to the rms potential expected from |U|, to the misfit, and so shrinks what the "
+                                "data do not demand. 0 = off. Find it with <i>L-curve</i>; it is also used by cluster jobs."),
     ("L-curve", "<i>weights</i>: at least three values ≥ 0. Every weight is fitted for <i>epochs per weight</i> from the present "
-                "fit (or from a new fit without L1); the plot shows misfit against L1, the corner is marked, its weight is "
-                "entered and its solution kept. Fit first until the misfit levels off, then run the L-curve."),
+                "fit (or from a new fit without L1), all from the same state; the plot shows misfit against L1, the corner "
+                "(largest curvature) is marked, its weight is entered above (for <i>continue</i> and for the cluster) and its "
+                "solution kept. Fit first until the misfit levels off, then run the L-curve."),
 ]) + _part("Crystal and beam", [
     ("thickness", "Start value in Å."),
     ("thickness histogram", "Several thicknesses in Å whose shares are fitted, for uneven crystals; empty = one thickness."),
@@ -108,7 +113,8 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
     ("absorption", "Loss into inelastic and thermal diffuse scattering. <i>none</i>; <i>proportional</i>: the same ratio U′/U for all "
                    "reflections, one unknown, the start value is 0; <i>free</i>: a U′ of its own for every reflection, which doubles the "
                    "number of unknowns."),
-    ("convergence", "Semi-angle of the illumination in mrad; 0 = parallel beam. Four times slower. Optionally refined."),
+    ("convergence", "Semi-angle of the illumination in mrad; 0 = parallel beam, otherwise four times slower. Refined if "
+                    "<i>refine the convergence angle</i> is ticked."),
     ("inversion centre at the origin", "Off: complex U, magnitude and phase are free. On: real U, only the sign is open, half the "
                                        "unknowns; correct only if the structure has an inversion centre at the origin. The note below it "
                                        "says whether the chosen crystal has one."),
@@ -121,10 +127,11 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
     ("constant background", "One constant per reflection for diffuse intensity that the extraction has left."),
 ]) + _part("Uneven specimen", [
     ("local crystal tilt, thickness, twin share, bending", "These become smooth maps over the beam tilt. For specimens over which the "
-                                                           "beam moves during the scan (wrinkles, folds)."),
+                                                           "beam moves during the scan (wrinkles, folds); they are splines, fitted "
+                                                           "together with the structure factors."),
     ("step of the maps", "Distance of their support points in mrad. Smaller = finer maps, more unknowns."),
     ("bent in the beam", "The orientation varies inside the illuminated area: start value as a vector (x y) in mrad (rms), for "
-                         "example <code>15 0</code>. Needed for <i>local bending</i>. Several times slower."),
+                         "example <code>15 0</code>. Needed for <i>local bending</i>. About seven times slower."),
 ]) + _part("Reading the result", [
     ("misfit (chi²)", "Mean squared deviation in units of the assumed error. Compare it only between fits with the same data and error "
                       "settings."),

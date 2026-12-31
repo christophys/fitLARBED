@@ -1353,27 +1353,11 @@ class App:
                     W.VBox([self.m_t, self.m_tkin, self.m_nodes, self.m_twin, self.m_method, self.m_abs, self.m_conv, self.m_convfit]),
                     W.VBox([self.m_scale, self.m_rel, self.m_floor, self.m_ft, self.m_fstep, self.m_bend, self.m_bg,
                             self.m_centro, self.s_centro])]),
-            W.HTML("<small><b>several starts</b>: <i>independent</i> fits, the one with the lowest misfit is shown; or a "
-                   "<i>particle swarm</i>: for the first 60 % of the epochs, every start is drawn again and again towards its "
-                   "own best point and towards the best of three others; then they refine the best solutions and their "
-                   "variants (other origin, reversed signs).</small>"),
-            W.HBox([W.HTML("<b>Uneven specimen</b>: the beam moves over it during the scan &nbsp;"), self.m_ftilt,
+            W.HBox([W.HTML("<b>Uneven specimen</b> (see the instructions) &nbsp;"), self.m_ftilt,
                     self.m_fthick, self.m_ftwin, self.m_fbend]),
-            W.HTML("<small>These quantities become smooth maps over the beam tilt (splines), fitted with the structure "
-                   "factors. <b>bent in the beam</b>: start value of the rms spread of the orientation inside the beam, as a "
-                   "vector (x y); the bending map needs it; seven times slower.</small>"),
-            W.HTML("<small><b>kinematic weights</b>: share of the epochs (0 to 1) in which intensities with little multiple "
-                   "scattering count more (1/C₂, after G. Kornilov); helps fits that start from random phases. While "
-                   "the weights change, the misfit may rise; compare only its final values. "
-                   "<b>convergence</b>: semi-angle of the illumination; 0 = parallel, otherwise four times slower.</small>"),
-            W.HTML("<small><b>L1 weight</b>: adds the L1 norm of the potential in real space (its mean absolute "
-                   "deviation from the median, relative to the rms potential expected from |U|) to the misfit. It favours "
-                   "sharp peaks on a flat background and shrinks what the data do not demand. <b>L-curve</b>: continues the "
-                   "present fit (or a new one) for every weight from the same state, plots misfit against L1, and takes the "
-                   "weight at the corner (largest curvature); the fit then holds that solution, and the weight is entered "
-                   "above, for 'continue' and for the cluster.</small>"),
+            manual,
             b, b_lc, self.s_fit, self.i_fit, self.i_stack, self.i_local, self.m_disc, self.i_cmp, self.p3.box,
-            self.pv3.box, manual])
+            self.pv3.box])
 
     def _which_fields(self, _=None):
         """Show only the settings that matter for this model and selection."""
