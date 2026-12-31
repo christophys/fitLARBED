@@ -1094,7 +1094,8 @@ class App:
         self.s_centro = W.HTML()
         self.m_t = _num(300.0, "thickness (Å)")
         self.m_nodes = _text("", "thickness histogram (Å)", placeholder="e.g. 60 120 200 300 430 600")
-        self.m_start = dd([("three-beam phases, further starts random", "triplet_first"), ("random phases", "kinematic"),
+        self.m_start = dd([("three-beam phases, then phases near 0, then random", "triplet_first"),
+                           ("random phases", "kinematic"), ("phases near 0 (±0.01 rad)", "near_zero"),
                            ("zero phases", "patterson"), ("phases from three-beam interference (all starts)", "triplet"),
                            ("known structure", "structure"), ("known, disturbed by ±40 %", "disturbed"),
                            ("fully random", "random")], "triplet_first", "start")
@@ -1493,7 +1494,7 @@ class App:
         self.h_seeds = _int(8, "starts")
         self.h_patt = W.Checkbox(value=True, description="plus one start with zero phases", indent=False)
         self.h_struct = W.Checkbox(value=True, description="plus one start from the known structure", indent=False)
-        self.h_trip = W.Checkbox(value=True, description="the first start with three-beam phases, the others random",
+        self.h_trip = W.Checkbox(value=True, description="first start three-beam phases, second near 0, others random",
                                  indent=False)
         self.h_time, self.h_par = _text(d["time_fit"], "time per fit"), _int(d["max_parallel"], "fits at the same time")
         self.h_clean = W.Checkbox(value=True, description="free the space on the cluster afterwards", indent=False)

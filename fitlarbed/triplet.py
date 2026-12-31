@@ -16,8 +16,8 @@ The phase of every term is the triplet invariant Phi = phi_h + phi_(g-h) - phi_g
 Steps of the triplet start:
 
 1. Thickness and |U_g| from the kinematic rocking curves |c1|^2 |U_g|^2 (Koch 2023, step 1): for each trial thickness
-   one linear regression per disc; optionally weighted with 1 / C2 (G. Kornilov), so that nearly kinematic intensities
-   decide.
+   one linear regression per disc, unweighted, intensities with |s_g| < 0.03 1/A; the thickness error from a bootstrap
+   over the reflections.
 2. For every measured intensity j (pattern, disc) the strongest paths h, ranked by |c2_h U_(g-h) U_h|.
 3. Calibration against the full model (Hopkins et al., bioRxiv 2026.12.21.775898, "sweep factor"): the Bloch-wave
    intensities for several random phase sets and their inverses are regressed on the path sums x_j(phi),
@@ -54,8 +54,7 @@ class TripletOptions:
     greedy: int = 10                 # sweeps at zero temperature at the end of each stage
     keep: int = 4                    # starts handed to the fit
     kinematic: bool = True           # thickness and |U_g| from the kinematic rocking curves (else: those of the fit)
-    thicknesses: tuple = ()          # trial thicknesses for step 1 (Angstrom; () : 0.4 ... 2.5 times the fit's)
-    c2_weight: bool = True           # weight 1 / C2 in step 1
+    thicknesses: tuple = ()          # trial thicknesses for step 1 (Angstrom; (): 0.25 ... 3 times the fit's)
     calibrated: bool = True          # weight r_j^2 of the calibration in the score
     seed: int = 0
 
@@ -100,27 +99,52 @@ def beams(model, p):
     return b[b != 0]
 
 
-def kinematic(fit, thicknesses, c2_weight=True):
-    """Step 1: (thickness, |U| of the unique reflections or NaN, misfit per trial thickness).  The scale of |U| is set
-    by the expected magnitudes (as in fit.kinematic_start); thickness and shape of the curves come from the data."""
-    from .fit import second_order
-    m, y, w, use = fit.model, fit.I_np, fit.w.cpu().numpy(), fit.use.copy()
+def kinematic(fit, thicknesses=None, s_max=0.03, boot=200, seed=0):
+    """Step 1: thickness and |U_g| from the kinematic rocking curves I = A_g |c1|^2 (|c1|^2 ~ sin^2(pi t s) / (pi s)^2),
+    one amplitude per reflection and one thickness for all, fitted to the single intensities with |s_g| < s_max
+    (unweighted squares: the weights of the fit, and the 1 / C2 weights, would favour the tails, where dynamical and
+    diffuse scattering broaden the curves and the crystal looks thinner).
+    Returns (thickness, |U| of the unique reflections or NaN, info) with info: misfit per trial thickness (table), the
+    error from a bootstrap over the reflections (error), the thicknesses of the single reflections (single: median,
+    16 % and 84 % quantiles) and whether the result lies at the edge of the trial range (edge).  The scale of |U| is set
+    by the expected magnitudes (as in fit.kinematic_start)."""
+    m, y, use = fit.model, fit.I_np, fit.use.copy()
     use[:, 0] = False
-    out = []
-    for t in thicknesses:
+    if thicknesses is None or len(thicknesses) == 0:
+        thicknesses = fit.mean_thickness() * np.geomspace(.25, 3.0, 400)
+    ts = np.asarray(thicknesses, float)
+    s = np.abs(m.excitation())
+    use &= s < s_max
+    ref = np.flatnonzero(use.sum(0) >= 8)
+    S = np.zeros((len(ts), len(ref)))
+    U2 = np.zeros((len(ts), y.shape[1]))
+    for i, t in enumerate(ts):
         T, a = geometry(m, t)
         c1 = np.abs(T[:, None] * _first(T[:, None] * a)) ** 2                   # (patterns, reflections)
-        ww = w * use
-        if c2_weight:
-            c2 = second_order(m, t)
-            k = np.where(use & np.isfinite(c2), 1 / np.maximum(c2, 1e-12), 0)
-            k = np.minimum(k, np.quantile(k[use], .99)) if use.any() else k
-            ww = ww * k / max((ww * k).sum() / max(ww.sum(), 1e-30), 1e-30)
+        ww = use.astype(float)
         num, den = (ww * y * c1).sum(0), (ww * c1 * c1).sum(0)
         u2 = np.where(den > 0, num / np.maximum(den, 1e-300), 0).clip(0)
-        r = (ww * (y - u2 * c1) ** 2).sum() / max((ww * y * y).sum(), 1e-300)
-        out.append((r, t, u2))
-    r, t, u2 = min(out, key=lambda q: q[0])
+        U2[i] = u2
+        S[i] = (ww * (y - u2 * c1) ** 2).sum(0)[ref]
+    tot = S.sum(1)
+    k = int(tot.argmin())
+
+    def refine(c, k):                                         # parabola through the three lowest points
+        if 0 < k < len(ts) - 1:
+            x, f = np.log(ts[k - 1:k + 2]), c[k - 1:k + 2]
+            d = f[0] - 2 * f[1] + f[2]
+            if d > 0:
+                return float(np.exp(x[1] + (x[1] - x[0]) * (f[0] - f[2]) / (2 * d)))
+        return float(ts[k])
+
+    t = refine(tot, k)
+    rng = np.random.default_rng(seed)
+    bs = [refine(c, int(c.argmin())) for c in (S[:, rng.integers(0, len(ref), len(ref))].sum(1) for _ in range(boot))]
+    single = np.array([refine(S[:, j], int(S[:, j].argmin())) for j in range(len(ref))])
+    info = dict(table=np.c_[ts, tot / max(tot.min(), 1e-300)], error=float(np.std(bs)) if len(ref) > 1 else np.nan,
+                single=tuple(np.percentile(single, [50, 16, 84])) if len(ref) else (np.nan,) * 3,
+                edge=k in (0, len(ts) - 1), reflections=len(ref))
+    u2 = U2[k]
     seen = (use.sum(0) >= 3) & (u2 > 0)
     look = {tuple(h): i for i, h in enumerate(m.uhkl)}
     mag = np.full((len(m.uhkl), 2), np.nan)
@@ -133,7 +157,7 @@ def kinematic(fit, thicknesses, c2_weight=True):
     has = ~np.isnan(mag).all(1)
     if has.any():
         A = A * np.sqrt((m.env[has] ** 2).sum() / (A[has] ** 2).sum())
-    return t, np.where(has, A, np.nan), np.array([(q[1], q[0]) for q in out])
+    return t, np.where(has, A, np.nan), info
 
 
 class Paths:
@@ -399,9 +423,14 @@ def triplet_start(fit, opt: TripletOptions = TripletOptions(), progress=None):
     say = progress or (lambda f, t: None)
     t0 = fit.mean_thickness()
     if opt.kinematic:
-        ts = opt.thicknesses or tuple(t0 * np.geomspace(.4, 2.5, 15))
-        t, A, table = kinematic(fit, ts, opt.c2_weight)
-        say(0.1, f"kinematic rocking curves: thickness {t:.0f} A")
+        t, A, table = kinematic(fit, opt.thicknesses or None)
+        if table["edge"]:
+            say(0.1, f"kinematic rocking curves: thickness at the edge of the range ({t:.0f} A); the entered "
+                     f"{t0:.0f} A is used")
+            t = t0
+        else:
+            say(0.1, f"kinematic rocking curves: thickness {t:.0f} +- {table['error']:.0f} A (single reflections "
+                     f"{table['single'][1]:.0f} - {table['single'][2]:.0f} A)")
     else:
         t, A, table = t0, np.abs(m.u()), None
     A = np.where(np.isfinite(A), A, 0.3 * m.env)                                     # unmeasured: expected size

@@ -485,8 +485,10 @@ class LayerFit(Fit):
     # ---------------------------------------------------------------- start values
     def start(self, kind, seed=0):
         m = self.model
-        if kind == "triplet_first":
-            kind = "kinematic"                          # the three-beam start needs the beam model
+        if kind == "triplet_first":                     # the three-beam start needs the beam model
+            kind = "patterson" if seed == 1 else "kinematic"
+        if kind == "near_zero":
+            kind = "patterson"
         rng = np.random.default_rng(seed)
         e = m.env
         sign = rng.choice([-1, 1], len(e)) if m.opt.centro else np.exp(2j * np.pi * rng.uniform(size=len(e)))

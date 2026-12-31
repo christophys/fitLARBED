@@ -78,8 +78,9 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
                            "the first 60 % of the epochs. Try every 10 epochs, k = 1, best together with the three-beam start."),
     ("fraction of the tilts fitted", "Below 1: each start fits a random subset of the tilts, drawn anew every few "
                                      "epochs (faster); the starts are compared on all tilts."),
-    ("number of starts", "Each has other random numbers. With the start 'three-beam phases, further starts random' the "
-                         "first start has three-beam phases, all others random ones. The one with the lowest misfit is shown."),
+    ("number of starts", "Each has other random numbers. With the start 'three-beam phases, then phases near 0, then "
+                         "random' the first start has three-beam phases, the second phases within +-0.01 rad of zero, "
+                         "all others random phases."),
     ("several starts", "<i>independent</i>, or a <i>particle swarm</i>: for 60 % of the epochs every start is drawn towards its own best "
                        "point and the best of three others, then the best solutions and their variants are refined."),
     ("epochs", "One epoch uses every pattern once (large scans with the layer model: a part of them, in turns)."),

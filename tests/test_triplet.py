@@ -55,7 +55,7 @@ def test_three_beam_paths_follow_the_full_model_and_favour_the_true_phases():
     f = Fit(F, Intensities(m.hkl, T, I, .03 * I + 1e-6, np.ones(I.shape, bool)), ModelOptions(**o),
             FitOptions(start="kinematic", scale="global", rel_error=.03, floor=1e-4), 20.0, device="cpu")
     t, A, table = tp.kinematic(f, (10.0, 14.0, 20.0, 28.0, 40.0))
-    assert t in (14.0, 20.0, 28.0)                                          # thickness from the rocking curves
+    assert 14.0 <= t <= 28.0 and table["error"] >= 0 and not table["edge"]  # thickness from the rocking curves
     ok = np.isfinite(A) & (abs(u) > 1e-3)
     assert np.corrcoef(A[ok], abs(u[ok]))[0, 1] > .9
     use = f.use.copy()

@@ -34,7 +34,8 @@ class FitOptions:
     start: str = "kinematic"          # structure | disturbed (by up to 40 %) | kinematic |
                                       # patterson (kinematic, zero phases) | random |
                                       # triplet (phases from three-beam interference, triplet.py; beam model) |
-                                      # triplet_first (seed 0: triplet, other seeds: kinematic)
+                                      # triplet_first (seed 0: triplet, seed 1: near_zero, further seeds: kinematic) |
+                                      # near_zero (kinematic magnitudes, phases random within +-0.01 rad)
     refine_thickness: bool = True
     refine_offset: bool = True
     refine_tilt_map: bool = False     # 2 x 2 map of the tilts (rotation, scales, shear)
@@ -214,9 +215,13 @@ class Fit:
         self.subset_rng, self.subset_now = np.random.default_rng([fopt.seed, 4242]), None
         kind = fopt.start
         if kind == "triplet_first":
-            kind = "triplet" if fopt.seed == 0 else "kinematic"
+            kind = {0: "triplet", 1: "near_zero"}.get(fopt.seed, "kinematic")
         if kind == "structure":
             u0 = frame.crystal.ug(m.uhkl, mopt.energy_eV)
+        elif kind == "near_zero":
+            u0 = np.abs(kinematic_start(m, I, use, rng, mopt.centro))
+            if not mopt.centro:
+                u0 = u0 * np.exp(1j * rng.uniform(-0.01, 0.01, len(u0)))
         elif kind in ("kinematic", "patterson"):
             u0 = kinematic_start(m, I, use, rng, mopt.centro)
             if kind == "patterson":

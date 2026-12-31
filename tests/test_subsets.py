@@ -44,6 +44,9 @@ def test_first_start_three_beam_then_random():
     f0 = _fit(q, start="triplet_first", seed=0, epochs=1)
     f1 = _fit(q, start="triplet_first", seed=1, epochs=1)
     assert "thickness" in f0.triplet and not hasattr(f1, "triplet")
+    assert np.abs(np.angle(f1.u_start)).max() <= 0.0100001                 # second start: phases near 0
+    f2 = _fit(q, start="triplet_first", seed=2, epochs=1)
+    assert np.abs(np.angle(f2.u_start)).max() > 1.0                         # further starts: random
 
 
 def test_collapsed_particle_starts_again():

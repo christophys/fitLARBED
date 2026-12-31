@@ -217,6 +217,30 @@ With seed 2 on the abTEM data the fit found the structure: correlation 1.00, 1.0
 1.4 Å⁻¹ (0.65 and 0.36 above, where no intensities were measured), all Ga and O columns in place; the fit started from the
 true structure reaches 2.56. The synthetic 40 Å data were not solved by any seed (wrong lowest orders).
 
+**Thickness of the three-beam start** from the kinematic rocking curves: one thickness and one amplitude per reflection
+fitted to the single intensities with |s_g| < 0.03 Å⁻¹, unweighted (neither the fit's weights nor 1/C2, which favour the
+tails broadened by dynamical and diffuse scattering); error from a bootstrap over the reflections. abTEM Ga2O3 385 Å:
+429 ± 18 Å (300 K), 440 ± 18 Å (1800 K); single reflections 210–465 Å. At the edge of the trial range (0.25–3 times the
+entered thickness) the entered thickness is used.
+
+**Starts:** first three-beam phases, second phases within ±0.01 rad of zero (`start="near_zero"`), further ones random.
+
+**Only significantly measured beams** (selection "data", i_strong = i_weak = 0.003, s_strong = s_weak = 0: the
+reflections measured with at least 0.3 % of the strongest diffracted intensity in or next to a pattern, no weak and no
+unmeasured beams; 11 beams per pattern (5–44), 119 structure factors), abTEM Ga2O3 385 Å, 600 epochs, variance × 1/C2
+weights, flipping every 10 epochs (misfit / correlation; the fit from the true structure in brackets):
+
+| start | 300 K (32.32 / 0.89) | 1800 K (23.66 / 0.88) |
+|---|---|---|
+| three-beam | 34.80 / 0.57 | **23.37 / 0.87** |
+| phases near 0 | **32.61 / 0.90** | 25.62 / 0.76 |
+| random (seed 2) | 33.92 / 0.63 | 25.99 / 0.65 |
+| 9–10 more random starts | 1 of 9 solved (32.61 / 0.91) | 3 of 10 solved (23.37–23.53 / 0.87–0.88) |
+
+Every solved start has the misfit of the fit from the true structure, every failed one a higher misfit: with several
+starts the lowest misfit picks the solution. Without flipping no start was solved (even the fit from the true structure
+drifts in the higher orders, correlation 0.58 / 0.57). One fit takes about 30 s on one core.
+
 **Fit** (`fit.py`). Parameters: U_g (relative to the magnitude expected from the composition, with a weak prior of that
 size), absorption, thickness or its histogram, tilt map, tilt of single frames, intensity scale. Only the propagated vector
 is computed, not the matrix exponential; CPUs use a small C kernel, GPUs torch.
