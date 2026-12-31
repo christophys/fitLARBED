@@ -295,7 +295,7 @@ def stack_figure(r, most=14):
     return f
 
 
-MANUAL_URL = "https://github.com/christophys/fitLARBED/blob/main/docs/fitLARBED_User_Manual.pdf"
+MANUAL_URL = "https://github.com/christophys/fitLARBED/raw/main/docs/fitLARBED_User_Manual.pdf"
 
 
 
@@ -467,12 +467,170 @@ class App:
             self.tabs.set_title(i, n)
         self.ui = W.VBox([W.HTML(f"<h3 style='margin:4px 0'>fitLARBED {__version__}</h3><small>Structure factors from "
                                  "rocking-beam electron diffraction · <a href='" + MANUAL_URL + "' target='_blank' "
-                                 "rel='noopener'>User manual (PDF)</a></small>"), self.tabs, self.task.box, self.task_hpc.box, self.task_res.box, self.logbox])
+                                 "rel='noopener'>User manual (PDF)</a></small>"), self._presets_box(), self.tabs, self.task.box, self.task_hpc.box, self.task_res.box, self.logbox])
         self.tabs.observe(lambda c: c["new"] == 3 and self._owner_defaults(), "selected_index")
 
     # ------------------------------------------------------------------ helpers
     def log(self, text):
         self.logbox.value = (time.strftime("%H:%M:%S ") + str(text) + "\n" + self.logbox.value)[:20000]
+
+    # ------------------------------------------------------------------ parameter sets (all settings)
+    PRESET_PREFIXES = ("m_", "w_", "h_", "e_", "d_")
+
+    def _param_widgets(self):
+        """The settings of all tabs: widgets with a simple value, never tokens, passwords, addresses or projects."""
+        from . import presets
+        skip = (W.HTML, W.Label, W.Button, W.FileUpload, W.Password, W.HTMLMath)
+        out = {}
+        for n, w in vars(self).items():
+            if (n.startswith(self.PRESET_PREFIXES) and isinstance(w, W.ValueWidget) and not isinstance(w, skip)
+                    and presets.allowed(n) and isinstance(w.value, (str, int, float, bool, tuple, list))):
+                out[n] = w
+        return out
+
+    def get_settings(self):
+        return {n: (list(w.value) if isinstance(w.value, tuple) else w.value) for n, w in self._param_widgets().items()}
+
+    def set_settings(self, settings):
+        """Apply a parameter set; returns (applied, skipped) names."""
+        ws, done, skipped = self._param_widgets(), [], []
+        for n, v in settings.items():
+            w = ws.get(n)
+            if w is None:
+                skipped.append(n)
+                continue
+            try:
+                if isinstance(w, (W.Dropdown, W.RadioButtons, W.Select, W.ToggleButtons)):
+                    vals = [o[1] if isinstance(o, tuple) else o for o in w.options]
+                    if v not in vals:
+                        skipped.append(n)
+                        continue
+                w.value = tuple(v) if isinstance(w.value, tuple) else v
+                done.append(n)
+            except Exception:  # noqa: BLE001 - a value the widget does not take
+                skipped.append(n)
+        return done, skipped
+
+    def _preset_user(self):
+        """(user id, name) of the NOMAD account of tab 1; outside NOMAD without an account: ('local', '')."""
+        try:
+            if self.w_token.value.strip():
+                me = self.client().me()
+                return str(me.get("user_id") or me.get("username")), str(me.get("name") or me.get("username") or "")
+        except Exception:  # noqa: BLE001
+            pass
+        return (None, "") if self.server_mode else ("local", "")
+
+    def _presets_box(self):
+        lab = lambda t: W.HTML(t, layout=W.Layout(width="110px"))  # noqa: E731
+        self.p_sel = W.Dropdown(options=[("(no saved parameter sets)", "")], layout=W.Layout(width="420px"))
+        self.p_name = W.Text(placeholder="name, e.g. 'Ga2O3 [010], three-beam + flipping'", layout=W.Layout(width="420px"))
+        self.p_shared = W.Checkbox(value=False, description="for all users", indent=False, layout=W.Layout(width="auto"))
+        self.p_link, self.p_msg = W.HTML(), W.HTML()
+        b = lambda d, i, f, w="90px": W.Button(description=d, icon=i, layout=W.Layout(width=w))  # noqa: E731
+        bl, bd, bs, bf, br = (b("load", "folder-open", None), b("delete", "trash", None), b("save", "save", None),
+                              b("download", "download", None, "110px"), b("refresh", "refresh", None))
+        bl.on_click(lambda _: self._preset_load())
+        bd.on_click(lambda _: self._preset_delete())
+        bs.on_click(lambda _: self._preset_save())
+        bf.on_click(lambda _: self._preset_download())
+        br.on_click(lambda _: self._presets_refresh())
+        up = W.FileUpload(accept=".yaml,.yml", multiple=False, description="load from disk", layout=W.Layout(width="160px"))
+        up.observe(lambda c: self._preset_upload(c["new"]), "value")
+        box = W.VBox([
+            W.HTML("<small>All settings of tabs 1 - 5 (not the NOMAD address, project, tokens or passwords), saved on "
+                   "the server for you or for all users, or as a file.</small>"),
+            W.HBox([lab("Saved sets:"), self.p_sel, bl, bd, br]),
+            W.HBox([lab("Save as:"), self.p_name, self.p_shared, bs]),
+            W.HBox([lab("File:"), bf, self.p_link, up]), self.p_msg])
+        acc = W.Accordion(children=[box])
+        acc.set_title(0, "Parameter sets: save and load all settings")
+        acc.selected_index = None
+        acc.observe(lambda c: c["new"] == 0 and self._presets_refresh(), "selected_index")
+        return acc
+
+    def _presets_refresh(self, select=None):
+        from . import presets
+        uid, _ = self._preset_user()
+        items = presets.listing(uid) if uid else []
+        self._presets = {t["path"]: t for t in items}
+        opts = [(("👥 " if t["shared"] else "") + t["name"] + (f"  ({t['saved'][:10]}" + (
+            f", {t['saved_by']})" if t["shared"] and t["saved_by"] else ")") if t["saved"] else ""), t["path"])
+            for t in items]
+        self.p_sel.options = opts or [("(no saved parameter sets)" if uid else
+                                       "(enter a NOMAD token in tab 1 for saved parameter sets)", "")]
+        if select in self._presets:
+            self.p_sel.value = select
+
+    def _preset_apply(self, settings, what):
+        done, skipped = self.set_settings(settings)
+        self._say(self.p_msg, f"{len(done)} settings taken from {what}" + (
+            f"; {len(skipped)} not applicable here" if skipped else ""))
+        self.log(f"parameter set {what}: {len(done)} settings")
+
+    def _preset_load(self):
+        from . import presets
+        path = self.p_sel.value
+        if not path:
+            return self._say(self.p_msg, "choose a parameter set", False)
+        try:
+            s, head = presets.load(path)
+        except Exception as e:  # noqa: BLE001
+            return self._say(self.p_msg, f"cannot read the parameter set: {e}", False)
+        self._preset_apply(s, f"'{head.get('name') or os.path.basename(path)}'")
+
+    def _preset_save(self):
+        from . import presets
+        uid, uname = self._preset_user()
+        name = self.p_name.value.strip()
+        if not uid:
+            return self._say(self.p_msg, "enter a NOMAD token in tab 1 to save parameter sets on the server", False)
+        if not name:
+            return self._say(self.p_msg, "give the parameter set a name", False)
+        try:
+            path = presets.save(self.get_settings(), name, uid, uname, shared=self.p_shared.value,
+                                program=f"fitlarbed {__version__}")
+        except Exception as e:  # noqa: BLE001
+            return self._say(self.p_msg, f"cannot save the parameter set: {e}", False)
+        self._presets_refresh(select=path)
+        self._say(self.p_msg, f"parameter set '{name}' saved" + (" for all users" if self.p_shared.value else ""))
+
+    def _preset_delete(self):
+        from . import presets
+        path, (uid, _) = self.p_sel.value, self._preset_user()
+        if not path or not uid:
+            return self._say(self.p_msg, "choose a parameter set", False)
+        name = (self._presets.get(path) or {}).get("name", "")
+        try:
+            presets.delete(path, uid)
+        except Exception as e:  # noqa: BLE001
+            return self._say(self.p_msg, f"cannot delete the parameter set: {e}", False)
+        self._presets_refresh()
+        self._say(self.p_msg, f"parameter set '{name}' deleted")
+
+    def _preset_download(self):
+        import base64
+        from . import presets
+        uid, uname = self._preset_user()
+        name = self.p_name.value.strip() or "fitLARBED parameters " + time.strftime("%Y-%m-%d")
+        text = presets.dump(self.get_settings(), name, uname, uid if uid not in (None, "local") else "",
+                            f"fitlarbed {__version__}")
+        fn = presets.slug(name) + ".fitlarbed-parameters.yaml"
+        self.p_link.value = (f"<a download='{html.escape(fn)}' href='data:application/x-yaml;base64,"
+                             f"{base64.b64encode(text.encode()).decode()}' style='margin-left:8px'>💾 save "
+                             f"{html.escape(fn)}</a>")
+        self._say(self.p_msg, "click the link to save the file")
+
+    def _preset_upload(self, value):
+        from . import presets
+        if not value:
+            return
+        v = value[0] if isinstance(value, (list, tuple)) else next(iter(value.values()))
+        try:
+            s, head = presets.parse(bytes(v["content"]))
+        except Exception as e:  # noqa: BLE001
+            return self._say(self.p_msg, f"cannot read the file: {e}", False)
+        self._preset_apply(s, f"the file '{v.get('name', '')}'")
 
     @staticmethod
     def _say(w, text, ok=True):
@@ -1093,6 +1251,7 @@ class App:
         self.m_centro = W.Checkbox(value=False, description="inversion centre at the origin (real U)", indent=False)
         self.s_centro = W.HTML()
         self.m_t = _num(300.0, "thickness (Å)")
+        self.m_tkin = W.Checkbox(value=False, description="start thickness from the rocking curves", indent=False)
         self.m_nodes = _text("", "thickness histogram (Å)", placeholder="e.g. 60 120 200 300 430 600")
         self.m_start = dd([("three-beam phases, then phases near 0, then random", "triplet_first"),
                            ("random phases", "kinematic"), ("phases near 0 (±0.01 rad)", "near_zero"),
@@ -1191,7 +1350,7 @@ class App:
             W.HBox([W.VBox([self.m_start, self.m_nstart, self.m_search, self.m_epochs, self.m_lr, self.m_loss, self.m_kin,
                             self.m_kinfix, self.m_gdata,
                             self.m_l1, self.m_flip, self.m_flipk, self.m_subset, self.m_subset_every]),
-                    W.VBox([self.m_t, self.m_nodes, self.m_twin, self.m_method, self.m_abs, self.m_conv, self.m_convfit]),
+                    W.VBox([self.m_t, self.m_tkin, self.m_nodes, self.m_twin, self.m_method, self.m_abs, self.m_conv, self.m_convfit]),
                     W.VBox([self.m_scale, self.m_rel, self.m_floor, self.m_ft, self.m_fstep, self.m_bend, self.m_bg,
                             self.m_centro, self.s_centro])]),
             W.HTML("<small><b>several starts</b>: <i>independent</i> fits, the one with the lowest misfit is shown; or a "
@@ -1359,7 +1518,8 @@ class App:
                         kinematic_weight=self.m_kin.value, kinematic_fixed=self.m_kinfix.value, loss=self.m_loss.value,
                         background=self.m_bg.value, l1=max(self.m_l1.value, 0.0),
                         flip_every=max(self.m_flip.value, 0), flip_k=self.m_flipk.value,
-                        subset=min(max(self.m_subset.value, 0.01), 1.0), subset_every=max(self.m_subset_every.value, 1))
+                        subset=min(max(self.m_subset.value, 0.01), 1.0), subset_every=max(self.m_subset_every.value, 1),
+                        thickness_from_data=self.m_tkin.value)
         return mo, fo
 
     def _fit_object(self):

@@ -22,6 +22,7 @@ class FitOptions:
     lr: float = 0.02                  # step of U_g relative to the expected |U_g| at this |g|
     lr_geometry: float = 0.01         # step of ln(thickness), spread; tilt offset in units of 0.1 mrad * 10
     batch: int = 0                    # patterns per step (0: all; smaller = stochastic, faster per epoch)
+    thickness_from_data: bool = False # start thickness from the kinematic rocking curves (20 - 2000 A), for all starts
     subset: float = 1.0               # fraction of the patterns (tilts) fitted; < 1: a random subset, drawn anew every
     subset_every: int = 5             # ... so many epochs, other subsets for other seeds (the misfit reported: all)
     scale: str = "global"             # or "pattern": one intensity scale per pattern
@@ -199,6 +200,14 @@ class Fit:
         self.kin_raw = None
         self.log_bg = torch.nn.Parameter(torch.full((len(m.hkl),), -7.0, device=dev), requires_grad=fopt.background)
         self.kin = None
+        self.I_np = I
+        self.thickness_estimate = None
+        if fopt.thickness_from_data:
+            from .triplet import kinematic
+            t_k, _, info = kinematic(self, np.geomspace(20.0, 2000.0, 400))
+            self.thickness_estimate = dict(thickness=t_k, error=info["error"], single=info["single"], edge=info["edge"])
+            if not info["edge"]:
+                m.log_t.data = torch.tensor(float(np.log(t_k)), device=m.dev)
         if fopt.kinematic_weight > 0 or fopt.kinematic_fixed:
             c2 = second_order(m, self.mean_thickness())
             if mopt.rods:                                    # smallest value of the rod's reflections

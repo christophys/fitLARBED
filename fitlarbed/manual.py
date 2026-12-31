@@ -76,6 +76,12 @@ TAB3 = "<div style='max-width:1100px;line-height:1.45'>" + _part("In short", [
                            "flipping of Oszlanyi & Suto), and the structure factors the data hardly fix -- mostly the high "
                            "orders -- take the values of the flipped potential; those the data fix keep theirs. Active during "
                            "the first 60 % of the epochs. Try every 10 epochs, k = 1, best together with the three-beam start."),
+    ("start thickness from the rocking curves", "The thickness is estimated from the data before the fit (20 - 2000 Å): "
+                                                "kinematic rocking curves, one thickness for all reflections, unweighted; "
+                                                "the entered thickness is then not used."),
+    ("parameter sets", "Above the tabs: save all settings under a name, for yourself or for all users of this NOMAD, "
+                       "load or delete them, or save them as a file and load it again. Never stored: NOMAD address, "
+                       "project, tokens, passwords, cluster account."),
     ("fraction of the tilts fitted", "Below 1: each start fits a random subset of the tilts, drawn anew every few "
                                      "epochs (faster); the starts are compared on all tilts."),
     ("number of starts", "Each has other random numbers. With the start 'three-beam phases, then phases near 0, then "

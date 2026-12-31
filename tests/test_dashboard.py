@@ -151,3 +151,31 @@ def test_cluster_gets_the_public_address(tmp_path, monkeypatch):
     assert a._cluster_api() == inside                                    # nothing better known: kept, with a warning
     monkeypatch.setenv("FITLARBED_NOMAD_PUBLIC_API", "https://nomad.example.org/api/v1")
     assert a._cluster_api() == "https://nomad.example.org/api/v1"
+
+
+def test_parameter_sets_saved_and_loaded(tmp_path, monkeypatch):
+    from fitlarbed import presets
+    monkeypatch.setenv("FITLARBED_SETTINGS_DIR", str(tmp_path / "sets"))
+    a = App(work_dir=str(tmp_path / "w"))
+    s = a.get_settings()
+    assert "m_gmax" in s and "m_start" in s and not any("token" in k or k in ("w_url", "w_upload") for k in s)
+    a.m_gmax.value, a.m_flip.value, a.m_start.value = 1.7, 10, "kinematic"
+    a.p_name.value = "my set"
+    a._preset_save()
+    a.p_shared.value, a.p_name.value = True, "shared set"
+    a._preset_save()
+    names = sorted(t["name"] for t in presets.listing("local"))
+    assert names == ["my set", "shared set"]
+    b = App(work_dir=str(tmp_path / "w2"))
+    b._presets_refresh()
+    b.p_sel.value = [p for p, t in b._presets.items() if t["name"] == "my set"][0]
+    b._preset_load()
+    assert (b.m_gmax.value, b.m_flip.value, b.m_start.value) == (1.7, 10, "kinematic")
+    b._preset_download()
+    assert "base64," in b.p_link.value
+    text = presets.dump(b.get_settings(), "x")
+    c = App(work_dir=str(tmp_path / "w3"))
+    c._preset_upload([{"name": "x.yaml", "content": text.encode()}])
+    assert c.m_gmax.value == 1.7
+    b._preset_delete()
+    assert [t["name"] for t in presets.listing("local")] == ["shared set"]

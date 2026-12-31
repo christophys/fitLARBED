@@ -31,6 +31,10 @@ data, storing and running cluster jobs, and showing results can run at the same 
 | 4 GPU cluster | stores the job in NOMAD and submits it with address, user name and password, or with a command |
 | 5 Results | reads progress and results of the cluster jobs from NOMAD |
 
+**Parameter sets** (box above the tabs): all settings of tabs 1–5 can be saved under a name and loaded again, for yourself or for all users of the dashboard (like the metadata templates of EMingest), or downloaded and loaded as a YAML file. NOMAD address, project, tokens, passwords and selected files are never stored. Sets are kept in `FITLARBED_SETTINGS_DIR`, in a NOMAD Oasis under `.volumes/fs/fitlarbed/parameter-sets`, otherwise in `~/.local/share/fitlarbed/parameter-sets`.
+
+**Start thickness from the rocking curves** (tab 3, `FitOptions(thickness_from_data=True)`): the fit starts from the thickness of the unweighted kinematic rocking-curve fit (grid 20–2000 Å) instead of the entered thickness, so no thickness has to be known.
+
 ![Dashboard](docs/dashboard_fit.png)
 
 ## Method
